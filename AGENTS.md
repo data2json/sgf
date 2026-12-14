@@ -7,7 +7,7 @@
 ## 1. Environment, Tooling & Licensing Rules
 
 * **Package Manager (`uv` only):** Use `uv` exclusively (`uv sync`, `uv add`, `uv run pytest`, `uv run ruff check`, `uv run ruff format --check`, `uv run mypy src tests`). Never invoke `pip`, `pip install`, `conda`, or system Python directly.
-* **Python & Pre-Built Wheels Only:** Target Python `>=3.12` on `thegreenbox` (Ubuntu 24.04, NVIDIA RTX 4090 24 GB). Use pre-built binary wheels for `torch`, `triton`, `transformers`, `flash-linear-attention`, and `pydantic` v2. **Never compile C++/CUDA extensions from source** (`setup.py build_ext`, `ninja` CUDA builds, or source-only wheel builds are forbidden). Implement custom fused GPU operations in pure PyTorch (`torch.compile`-friendly) or `@triton.jit`.
+* **Python, Wheels & Acceleration Extensions:** Target Python `>=3.12` on `thegreenbox` (Ubuntu 24.04, NVIDIA RTX 4090 24 GB). Prefer pre-built binary wheels for `torch`, `triton`, `transformers`, `flash-linear-attention`, and `pydantic` v2; building permissive upstream CUDA/C++ acceleration packages (such as `causal-conv1d`) from source via `uv` is permitted when pre-built wheels are unavailable for the active Python/PyTorch ABI. Implement SGF's own custom fused GPU operations in pure PyTorch (`torch.compile`-friendly) or `@triton.jit`.
 * **Permissive FOSS Licensing Only:** Every runtime and dev dependency must carry a permissive license (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, or `PSF-2.0`). Packages licensed under `GPLv3`, `AGPLv3`, or any `*GPLv3` variant are strictly prohibited.
 * **Code Quality Gates:** Every commit/milestone must pass:
   * `uv run ruff check src tests`

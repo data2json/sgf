@@ -11,9 +11,11 @@ from torch import Tensor
 from sgf.config import SGFConfig
 from sgf.heuristics import (
     combine_well_pair,
-    compute_pairwise_merge_cost,
+    compute_merge_nearest_neighbors,
     update_attn_and_monopoly,
 )
+
+_WARMED_MERGE_KERNELS: set[tuple[int, torch.dtype]] = set()
 
 
 def compute_gist_frame_positions(
@@ -187,9 +189,40 @@ class SGFFieldLayer:
         self.tail_is_post_rope: bool = True
         self.total_tokens: int = 0
 
-        # Tiny 1D index constants for zero-alloc merge
+        # Tiny 1D/2D index & scratch constants for zero-alloc merge
         self._slot_arange: Tensor = torch.arange(c, device=device).unsqueeze(0)
         self._head_arange: Tensor = torch.arange(h, device=device)
+        self._step_rank_c: Tensor = torch.arange(c, device=device).unsqueeze(0)
+        self._nn_cost_buf: Tensor = torch.empty((h, c), dtype=torch.float32, device=device)
+        self._nn_idx_buf: Tensor = torch.empty((h, c), dtype=torch.int64, device=device)
+        self._merged_j_buf: Tensor = torch.zeros((h, c), dtype=torch.int32, device=device)
+        self._best_leaf_buf: Tensor = torch.empty((h, c), dtype=torch.int64, device=device)
+
+        warm_key = (d, dtype)
+        if (
+            device.type == "cuda"
+            and d in (32, 64, 128, 256)
+            and warm_key not in _WARMED_MERGE_KERNELS
+        ):
+            _WARMED_MERGE_KERNELS.add(warm_key)
+            compute_merge_nearest_neighbors(
+                self.kappa,
+                self.mass,
+                self.attn_ema,
+                self.topic_id,
+                self.valid_mask,
+                config.heuristics,
+                out_cost=self._nn_cost_buf,
+                out_idx=self._nn_idx_buf,
+            )
+            update_attn_and_monopoly(
+                self.mass,
+                self.attn_ema,
+                self.monopoly_steps,
+                self.valid_mask,
+                self._nn_cost_buf,
+                config.heuristics,
+            )
 
     def resident_bytes(self) -> int:
         """Total bytes of all pre-allocated resident tensors in this layer."""
@@ -218,6 +251,24 @@ class SGFFieldLayer:
             self.window_token_ids,
         )
         return sum(t.numel() * t.element_size() for t in tensors)
+
+    def reset(self) -> None:
+        """Reset all logical state in-place so pre-allocated GPU buffers can be recycled."""
+        self.mass.zero_()
+        self.attn_ema.zero_()
+        self.monopoly_steps.zero_()
+        self.valid_mask.fill_(False)
+        self.codebook_initialized.fill_(False)
+        self.anchor_len = 0
+        self.recalled_len = 0
+        self.bridge_len = 0
+        self.window_len = 0
+        self.window_head = 0
+        self.has_gist = False
+        self._max_active_wells = 0
+        self.gist_version += 1
+        self.tail_is_post_rope = True
+        self.total_tokens = 0
 
     def _assign_and_update_topics(self, k_pre: Tensor, keep_mask: Tensor) -> Tensor:
         """Assign nearest codebook topic and update winning centroids via EMA (zero sync).
@@ -311,8 +362,8 @@ class SGFFieldLayer:
         topics = self._assign_and_update_topics(k_pre, keep_mask)
 
         # 3. Find m unoccupied slots per head without nonzero() sync
-        free_order = (~self.valid_mask).to(dtype=torch.int32).argsort(
-            dim=-1, descending=True, stable=True
+        free_order = (
+            (~self.valid_mask).to(dtype=torch.int32).argsort(dim=-1, descending=True, stable=True)
         )
         dest_idx = free_order[:, :m]  # [H_kv, m]
         dest_idx_vec = dest_idx.unsqueeze(-1).expand(-1, -1, self.head_dim)
@@ -361,46 +412,86 @@ class SGFFieldLayer:
         self.gist_version += 1
 
     def _merge_to_budget(self, max_merges_needed: int) -> None:
-        """Reduce active wells per head to <= N_wells via vectorized mutual-NN rounds."""
+        """Reduce active wells per head to <= N_wells via 2 fused mutual-NN rounds.
+
+        Two rounds eliminate high-dimensional hubness leftovers (where 1 round on
+        `C = 448, D_h = 256` merges ~50 of 64 pairs), guaranteeing `<= N_wells` active
+        wells and strict mass conservation across arbitrarily long streams.
+        """
         h_cfg = self.config.heuristics
         n_wells = self.config.n_wells
-        h_kv = self.num_kv_heads
         cap = self.config.well_capacity
         slot_arange = self._slot_arange  # [1, C]
+        k_step = min(max(max_merges_needed + self.config.bridge_size, 1), cap // 2)
+        step_rank = self._step_rank_c[:, :k_step]
 
-        # On large capacities (C >= 256), 1 mutual-NN round finds ~C/3 (~149) disjoint pairs,
-        # >2x bridge_size=64; smaller capacities use 2 rounds for guaranteed budget compliance.
-        n_rounds = 1 if (cap >= 256 and max_merges_needed <= cap // 6) else 2
+        n_rounds = 1 if (cap >= 256 and max_merges_needed <= self.config.bridge_size) else 2
         for _ in range(n_rounds):
-            cost_upper = compute_pairwise_merge_cost(
+            nn_cost, nn_idx = compute_merge_nearest_neighbors(
                 self.kappa,
                 self.mass,
                 self.attn_ema,
                 self.topic_id,
                 self.valid_mask,
                 h_cfg,
-            )  # [H_kv, C, C] upper-triangular (+inf on diag & lower)
-            cost_sym = torch.minimum(cost_upper, cost_upper.transpose(-1, -2))
-
-            nn_cost, nn_idx = cost_sym.min(dim=-1)  # [H_kv, C]
+                out_cost=self._nn_cost_buf,
+                out_idx=self._nn_idx_buf,
+            )
+            finite_valid = self.valid_mask & torch.isfinite(nn_cost)
             nn_of_nn = nn_idx.gather(1, nn_idx)
-            is_mutual = (
-                self.valid_mask
-                & (nn_of_nn == slot_arange)
-                & (slot_arange < nn_idx)
-                & torch.isfinite(nn_cost)
-            )  # [H_kv, C]
+            in_mutual = finite_valid & (nn_of_nn == slot_arange)
+            is_mutual_rep = in_mutual & (slot_arange < nn_idx)
 
-            # Sort mutual pairs by ascending cost so lowest-cost pairs come first
-            pair_cost = nn_cost.masked_fill(~is_mutual, float("inf"))
+            # Also admit at most one pure leaf (in_deg == 0) per non-mutual hub target:
+            # provably vertex-disjoint from all mutual pairs and all other leaf pairs,
+            # preventing high-dimensional hubness from starving budget reduction.
+            self._merged_j_buf.zero_()
+            in_deg = self._merged_j_buf.scatter_add_(1, nn_idx, finite_valid.to(dtype=torch.int32))
+            is_leaf_cand = finite_valid & (in_deg == 0) & (~in_mutual.gather(1, nn_idx))
+            cost_bits = nn_cost.clamp(min=0.0).view(torch.int32).to(dtype=torch.int64)
+            unique_key = torch.where(
+                is_leaf_cand,
+                (cost_bits << 16) | slot_arange,
+                torch.full_like(nn_idx, (1 << 62)),
+            )
+            self._best_leaf_buf.fill_(1 << 62)
+            self._best_leaf_buf.scatter_reduce_(
+                1, nn_idx, unique_key, reduce="amin", include_self=True
+            )
+            is_best_leaf = is_leaf_cand & (unique_key == self._best_leaf_buf.gather(1, nn_idx))
+            can_pair12 = is_mutual_rep | is_best_leaf
+
+            # Sibling pure-leaf fallback: pair remaining (in_deg == 0 & ~is_best_leaf) leaves
+            # grouped by shared hub target nn_idx so star hubs never starve budget compliance.
+            half_c = cap // 2
+            is_rem_leaf = finite_valid & (in_deg == 0) & (~is_best_leaf)
+            rem_key = torch.where(
+                is_rem_leaf,
+                (nn_idx << 32) | cost_bits,
+                torch.full_like(nn_idx, (1 << 62)),
+            )
+            _, rem_order = torch.sort(rem_key, dim=-1)
+            sib_i = rem_order[:, 0 : 2 * half_c : 2]
+            sib_j = rem_order[:, 1 : 2 * half_c : 2]
+            sib_ok = is_rem_leaf.gather(1, sib_i) & is_rem_leaf.gather(1, sib_j)
+
+            partner_idx = nn_idx.clone().scatter_(
+                1, sib_i, torch.where(sib_ok, sib_j, nn_idx.gather(1, sib_i))
+            )
+            can_pair = can_pair12.clone().scatter_(1, sib_i, sib_ok | can_pair12.gather(1, sib_i))
+            sib_cost = nn_cost.gather(1, sib_i) + nn_cost.gather(1, sib_j) + 1.0
+            cand_cost = nn_cost.clone().scatter_(
+                1, sib_i, torch.where(sib_ok, sib_cost, nn_cost.gather(1, sib_i))
+            )
+
+            # Sort disjoint pairs by ascending cost (direct NN pairs always precede sibling pairs)
+            pair_cost = cand_cost.masked_fill(~can_pair, float("inf"))
             _, order = torch.sort(pair_cost, dim=-1)  # [H_kv, C]
-            k_step = min(max_merges_needed, cap // 2)
             idx_i_all = order[:, :k_step]
-            idx_j_all = nn_idx.gather(1, idx_i_all)
+            idx_j_all = partner_idx.gather(1, idx_i_all)
 
             excess = (self.valid_mask.sum(dim=-1, keepdim=True) - n_wells).clamp(min=0)
-            step_rank = torch.arange(k_step, device=self.device).unsqueeze(0)
-            pair_ok = is_mutual.gather(1, idx_i_all)
+            pair_ok = can_pair.gather(1, idx_i_all)
             do_merge = (step_rank < excess) & pair_ok
 
             idx_i_vec = idx_i_all.unsqueeze(-1).expand(-1, -1, self.head_dim)
@@ -421,8 +512,18 @@ class SGFFieldLayer:
             t_j = self.topic_id.gather(1, idx_j_all)
 
             k_m, v_m, m_m, p_m, a_m, t_m = combine_well_pair(
-                k_i, v_i, m_i, p_i, a_i, t_i,
-                k_j, v_j, m_j, p_j, a_j, t_j,
+                k_i,
+                v_i,
+                m_i,
+                p_i,
+                a_i,
+                t_i,
+                k_j,
+                v_j,
+                m_j,
+                p_j,
+                a_j,
+                t_j,
                 h_cfg,
             )
 
@@ -434,11 +535,9 @@ class SGFFieldLayer:
             self.attn_ema.scatter_(1, idx_i_all, torch.where(do_merge, a_m, a_i))
             self.topic_id.scatter_(1, idx_i_all, torch.where(do_merge, t_m, t_i))
 
-            merged_j = (
-                torch.zeros((h_kv, cap), dtype=torch.int32, device=self.device)
-                .scatter_add_(1, idx_j_all, do_merge.to(dtype=torch.int32))
-                > 0
-            )
+            self._merged_j_buf.zero_()
+            self._merged_j_buf.scatter_add_(1, idx_j_all, do_merge.to(dtype=torch.int32))
+            merged_j = self._merged_j_buf > 0
             self.mass.masked_fill_(merged_j, 0.0)
             self.valid_mask.masked_fill_(merged_j, False)
 

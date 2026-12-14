@@ -29,13 +29,35 @@ uv run python scripts/eval_chat_template.py --mode 21k --seed 42
 uv run python scripts/eval_chat_template.py --mode 128k --seed 42
 ```
 
+### vLLM V1 Backend Plugin (Resident Field Tier)
+
+`sgf` registers a vLLM V1 `CUSTOM` attention backend (`sgf.vllm_backend.SGFAttentionBackend`) via `[project.entry-points."vllm.general_plugins"]`:
+
+- **Scope boundary:** The Hugging Face `SGFRunner` + `SGFCache` stack implements the full two-tier system (**Resident Field** + **Surprisal-Gated SQLite/RAM Orbital Memory** + Stage 2 shared-weight KV rehydration). The vLLM V1 plugin implements the **Resident Field tier** (`anchor + gist + bridge + window`, `A = 64` default anchor via `SGF_VLLM_ANCHOR_SIZE`, fused pure-Triton `+ln(M_i)` attention, live 1-token GQA monopoly EMA/release, runner `req_idx` slot isolation with LRU buffer recycling, and `customize_spec` dummy-page shrinking for `128K+` flat-VRAM serving). Pass `--no-enable-prefix-caching` when sharing common prefixes across requests so vLLM does not skip prefill tokens before SGF ingests them.
+
+```bash
+vllm bench throughput \
+  --model Qwen/Qwen3.5-0.8B \
+  --dtype bfloat16 \
+  --max-model-len 131072 \
+  --gpu-memory-utilization 0.5 \
+  --enforce-eager \
+  --language-model-only \
+  --attention-config '{"backend":"CUSTOM"}' \
+  --input-len 128000 \
+  --output-len 64 \
+  --num-prompts 1
+```
+
 ## Layout
 
 - `src/sgf/config.py` — Pydantic v2 `SGFConfig` & `SGFHeuristicsConfig`
 - `src/sgf/rope.py` — `float64`-angle RoPE, exact orthogonal inverse RoPE, and composed shift
-- `src/sgf/heuristics.py` — Pairwise merge cost, sharpness/monopoly rules, surprisal gate, recall scorer
-- `src/sgf/field.py` — Pre-allocated `SGFFieldLayer`, disjoint batch merge, `torch.cummax` frame mapper
-- `src/sgf/cache.py` — `SGFCache` (`transformers.DynamicCache` subclass) with live 1-token monopoly probe
+- `src/sgf/heuristics.py` — Pairwise merge cost, fused `@triton.jit` merge-NN kernel, sharpness/monopoly rules, surprisal gate, recall scorer
+- `src/sgf/field.py` — Pre-allocated `SGFFieldLayer`, disjoint NN + leaf-forest batch merge, `torch.cummax` frame mapper
+- `src/sgf/triton_attn.py` — Fused pure-Triton FlashAttention kernel with compact `[B, H_kv, K]` `+ln(M_i)` slot bias
+- `src/sgf/cache.py` — `SGFCache` (`transformers.DynamicCache` subclass) wired to `sgf_triton_attention` on CUDA + live monopoly probe
+- `src/sgf/vllm_backend.py` — vLLM V1 `CUSTOM` `AttentionBackend` (Resident Field tier, `128K+` flat-VRAM `customize_spec`)
 - `src/sgf/orbital_store.py` — Statement splitter, superseding chains, RAM index/LRU + SQLite WAL
 - `src/sgf/orbital_recall.py` — Stage 1 IDF + 5-hop closure & Stage 2 shared-weight KV rehydration
 - `src/sgf/runner.py` — Continuous cross-chunk surprisal, long-doc chunking, and turn loop

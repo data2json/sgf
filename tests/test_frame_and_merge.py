@@ -143,6 +143,62 @@ def test_monopoly_release_resets_mass() -> None:
     assert layer.monopoly_steps[0, 0].item() == 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton merge NN")
+def test_triton_merge_nn_and_high_dim_hubness_mass_conservation() -> None:
+    """Verify fused Triton merge-NN matches reference and conserves mass at D_h=256, C=448."""
+    from sgf.heuristics import compute_merge_nearest_neighbors, compute_pairwise_merge_cost
+
+    torch.manual_seed(37)
+    device = torch.device("cuda")
+    cfg = SGFConfig(n_wells=384, bridge_size=64, enable_sink_filter=False)
+    layer = SGFFieldLayer(
+        num_kv_heads=2,
+        head_dim=256,
+        config=cfg,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    # Seed 384 initial wells, then stream 200 x 64-token flushes (13,184 total tokens)
+    k0 = torch.randn(2, 384, 256, device=device, dtype=torch.bfloat16)
+    v0 = torch.randn(2, 384, 256, device=device, dtype=torch.bfloat16)
+    p0 = torch.arange(384, device=device, dtype=torch.float32)
+    layer.bulk_init_wells(k0, v0, p0)
+
+    # Check exact agreement between Triton merge-NN and dense reference cost_sym.min(-1)
+    nn_cost, nn_idx = compute_merge_nearest_neighbors(
+        layer.kappa,
+        layer.mass,
+        layer.attn_ema,
+        layer.topic_id,
+        layer.valid_mask,
+        cfg.heuristics,
+    )
+    ref_upper = compute_pairwise_merge_cost(
+        layer.kappa,
+        layer.mass,
+        layer.attn_ema,
+        layer.topic_id,
+        layer.valid_mask,
+        cfg.heuristics,
+    )
+    ref_sym = torch.minimum(ref_upper, ref_upper.transpose(-1, -2))
+    ref_cost, ref_idx = ref_sym.min(dim=-1)
+    assert torch.allclose(nn_cost[:2, :384], ref_cost[:2, :384], atol=1e-4)
+    assert torch.equal(nn_idx[:2, :384], ref_idx[:2, :384])
+
+    total_ingested = 384
+    for step in range(200):
+        kb = torch.randn(2, 64, 256, device=device, dtype=torch.bfloat16)
+        vb = torch.randn(2, 64, 256, device=device, dtype=torch.bfloat16)
+        pb = torch.arange(total_ingested, total_ingested + 64, device=device, dtype=torch.float32)
+        layer.absorb_tokens(kb, vb, pb)
+        total_ingested += 64
+        assert (layer.valid_mask.sum(dim=-1) <= cfg.n_wells).all(), f"Overflow at step {step}"
+
+    expected = torch.tensor([float(total_ingested), float(total_ingested)], device=device)
+    assert torch.allclose(layer.mass.sum(dim=-1), expected, rtol=1e-4, atol=1e-2)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for sync debug test")
 def test_zero_cuda_host_device_syncs() -> None:
     """Confirm zero CUDA host-device syncs in absorb_tokens and frame mapping."""
@@ -163,8 +219,7 @@ def test_zero_cuda_host_device_syncs() -> None:
     k_batches = [torch.randn(2, 16, 64, device=device, dtype=torch.bfloat16) for _ in range(10)]
     v_batches = [torch.randn(2, 16, 64, device=device, dtype=torch.bfloat16) for _ in range(10)]
     p_batches = [
-        torch.arange(i * 16, (i + 1) * 16, device=device, dtype=torch.float32)
-        for i in range(10)
+        torch.arange(i * 16, (i + 1) * 16, device=device, dtype=torch.float32) for i in range(10)
     ]
     t_batches = [torch.arange(16, device=device, dtype=torch.long) for _ in range(10)]
     attn_step = torch.rand(2, cfg.well_capacity, device=device, dtype=torch.float32)

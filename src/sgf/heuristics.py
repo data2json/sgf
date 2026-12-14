@@ -9,13 +9,13 @@ from __future__ import annotations
 import re
 
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor
 
 from sgf.config import SGFHeuristicsConfig
 
-_STRUCTURED_PAYLOAD_RE = re.compile(
-    r"(?:\d|[=:]|\b[A-Z][A-Za-z0-9_]{1,}\b|\b[0-9a-fA-F]{6,}\b)"
-)
+_STRUCTURED_PAYLOAD_RE = re.compile(r"(?:\d|[=:]|\b[A-Z][A-Za-z0-9_]{1,}\b|\b[0-9a-fA-F]{6,}\b)")
 _TRIU_MASK_CACHE: dict[tuple[int, torch.device], Tensor] = {}
 
 
@@ -104,6 +104,171 @@ def compute_pairwise_merge_cost(
     return cost.masked_fill(~allowed, float("inf"))
 
 
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_merge_nn_kernel(  # type: ignore[no-untyped-def]
+    K_ptr,
+    Mass_ptr,
+    Attn_ptr,
+    Topic_ptr,
+    Valid_ptr,
+    OutCost_ptr,
+    OutIdx_ptr,
+    stride_kh,
+    stride_kc,
+    stride_kd,
+    stride_sh,
+    stride_sc,
+    cap,
+    cosine_eps,
+    lambda_mass,
+    lambda_attn,
+    lambda_topic,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+) -> None:
+    pid_i = tl.program_id(0)
+    pid_h = tl.program_id(1)
+
+    offs_i = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
+    offs_d = tl.arange(0, HEAD_DIM)
+    mask_i = offs_i < cap
+
+    k_base = K_ptr + pid_h * stride_kh
+    s_off_i = pid_h * stride_sh + offs_i * stride_sc
+
+    v_i = tl.load(Valid_ptr + s_off_i, mask=mask_i, other=False).to(tl.int1)
+    active_i = mask_i & v_i
+
+    k_i = tl.load(
+        k_base + offs_i[:, None] * stride_kc + offs_d[None, :] * stride_kd,
+        mask=active_i[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    norm_i = tl.sqrt(tl.sum(k_i * k_i, axis=1)) + cosine_eps
+    u_i = k_i / norm_i[:, None]
+
+    m_i = tl.load(Mass_ptr + s_off_i, mask=active_i, other=0.0).to(tl.float32)
+    a_i = tl.load(Attn_ptr + s_off_i, mask=active_i, other=0.0).to(tl.float32)
+    t_i = tl.load(Topic_ptr + s_off_i, mask=active_i, other=0).to(tl.int32)
+
+    best_cost = tl.full((BLOCK_I,), float("inf"), dtype=tl.float32)
+    best_idx = tl.zeros((BLOCK_I,), dtype=tl.int64)
+
+    for start_j in range(0, cap, BLOCK_J):
+        offs_j = start_j + tl.arange(0, BLOCK_J)
+        mask_j = offs_j < cap
+        s_off_j = pid_h * stride_sh + offs_j * stride_sc
+
+        v_j = tl.load(Valid_ptr + s_off_j, mask=mask_j, other=False).to(tl.int1)
+        active_j = mask_j & v_j
+
+        k_j = tl.load(
+            k_base + offs_j[:, None] * stride_kc + offs_d[None, :] * stride_kd,
+            mask=active_j[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        norm_j = tl.sqrt(tl.sum(k_j * k_j, axis=1)) + cosine_eps
+        u_j = k_j / norm_j[:, None]
+
+        cos_ij = tl.dot(u_i, tl.trans(u_j), allow_tf32=False)
+        m_j = tl.load(Mass_ptr + s_off_j, mask=active_j, other=0.0).to(tl.float32)
+        a_j = tl.load(Attn_ptr + s_off_j, mask=active_j, other=0.0).to(tl.float32)
+        t_j = tl.load(Topic_ptr + s_off_j, mask=active_j, other=0).to(tl.int32)
+
+        cost_ij = (
+            (1.0 - cos_ij)
+            + lambda_mass * tl.log(1.0 + m_i[:, None] * m_j[None, :])
+            + lambda_attn * (a_i[:, None] + a_j[None, :])
+            + tl.where(t_i[:, None] != t_j[None, :], lambda_topic, 0.0)
+        )
+        allowed = active_i[:, None] & active_j[None, :] & (offs_i[:, None] != offs_j[None, :])
+        cost_ij = tl.where(allowed, cost_ij, float("inf"))
+
+        tile_min, tile_arg = tl.min(cost_ij, axis=1, return_indices=True)
+        better = tile_min < best_cost
+        best_idx = tl.where(better, (start_j + tile_arg).to(tl.int64), best_idx)
+        best_cost = tl.where(better, tile_min, best_cost)
+
+    tl.store(OutCost_ptr + s_off_i, best_cost, mask=mask_i)
+    tl.store(OutIdx_ptr + s_off_i, best_idx, mask=mask_i)
+
+
+def compute_merge_nearest_neighbors(
+    kappa: Tensor,
+    mass: Tensor,
+    attn_ema: Tensor,
+    topic_id: Tensor,
+    valid_mask: Tensor,
+    cfg: SGFHeuristicsConfig,
+    out_cost: Tensor | None = None,
+    out_idx: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Compute symmetric row-wise nearest neighbor `(nn_cost, nn_idx)` of `C(i, j)` (`i != j`).
+
+    Uses a single fused `@triton.jit` kernel on CUDA (eliminating `[H_kv, C, C]` DRAM
+    materialization) and falls back to `compute_pairwise_merge_cost` on CPU / non-supported dims.
+    """
+    h_kv, cap, head_dim = kappa.shape
+    if (
+        kappa.is_cuda
+        and head_dim in (32, 64, 128, 256)
+        and kappa.is_contiguous()
+        and mass.is_contiguous()
+        and attn_ema.is_contiguous()
+        and topic_id.is_contiguous()
+        and valid_mask.is_contiguous()
+    ):
+        nn_cost = (
+            out_cost
+            if out_cost is not None
+            else torch.empty((h_kv, cap), dtype=torch.float32, device=kappa.device)
+        )
+        nn_idx = (
+            out_idx
+            if out_idx is not None
+            else torch.empty((h_kv, cap), dtype=torch.int64, device=kappa.device)
+        )
+        block = 16 if head_dim == 256 else 32
+        grid = (triton.cdiv(cap, block), h_kv)
+        _sgf_merge_nn_kernel[grid](
+            kappa,
+            mass,
+            attn_ema,
+            topic_id,
+            valid_mask,
+            nn_cost,
+            nn_idx,
+            kappa.stride(0),
+            kappa.stride(1),
+            kappa.stride(2),
+            mass.stride(0),
+            mass.stride(1),
+            cap,
+            cfg.cosine_eps,
+            cfg.lambda_mass,
+            cfg.lambda_attn,
+            cfg.lambda_topic,
+            HEAD_DIM=head_dim,
+            BLOCK_I=block,
+            BLOCK_J=block,
+            num_stages=1,
+            num_warps=4,
+        )
+        return nn_cost, nn_idx
+
+    cost_upper = compute_pairwise_merge_cost(kappa, mass, attn_ema, topic_id, valid_mask, cfg)
+    cost_sym = torch.minimum(cost_upper, cost_upper.transpose(-1, -2))
+    res_cost, res_idx = cost_sym.min(dim=-1)
+    if out_cost is not None:
+        out_cost.copy_(res_cost)
+        res_cost = out_cost
+    if out_idx is not None:
+        out_idx.copy_(res_idx)
+        res_idx = out_idx
+    return res_cost, res_idx
+
+
 def combine_well_pair(
     kappa_i: Tensor,
     nu_i: Tensor,
@@ -152,6 +317,45 @@ def combine_well_pair(
     return kappa_out, nu_out, m_total, pos_out, attn_avg, topic_out
 
 
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_monopoly_inplace_kernel(  # type: ignore[no-untyped-def]
+    Mass_ptr,
+    Ema_ptr,
+    Steps_ptr,
+    Valid_ptr,
+    Attn_ptr,
+    stride_h,
+    cap,
+    decay,
+    mono_thresh,
+    mono_max_steps,
+    BLOCK_C: tl.constexpr,
+) -> None:
+    pid_h = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_C)
+    mask = offs < cap
+    base = pid_h * stride_h + offs
+
+    valid = tl.load(Valid_ptr + base, mask=mask, other=False).to(tl.int1) & mask
+    step_attn = tl.load(Attn_ptr + base, mask=valid, other=0.0).to(tl.float32)
+    ema = tl.load(Ema_ptr + base, mask=valid, other=0.0).to(tl.float32)
+    m = tl.load(Mass_ptr + base, mask=valid, other=0.0).to(tl.float32)
+    steps = tl.load(Steps_ptr + base, mask=valid, other=0).to(tl.int32)
+
+    new_ema = tl.where(valid, (1.0 - decay) * ema + decay * step_attn, 0.0)
+    gist_total = tl.maximum(tl.sum(step_attn, axis=0), 1e-8)
+    is_mono = valid & ((step_attn / gist_total) > mono_thresh)
+    next_steps = tl.where(is_mono, steps + 1, 0)
+    release = valid & (next_steps >= mono_max_steps)
+
+    new_m = tl.where(release, 1.0, m)
+    new_steps = tl.where(release, 0, next_steps)
+
+    tl.store(Ema_ptr + base, new_ema, mask=mask)
+    tl.store(Mass_ptr + base, new_m, mask=mask)
+    tl.store(Steps_ptr + base, new_steps, mask=mask)
+
+
 def update_attn_and_monopoly(
     mass: Tensor,
     attn_ema: Tensor,
@@ -162,16 +366,35 @@ def update_attn_and_monopoly(
 ) -> None:
     """In-place update of attention EMA and monopoly release rule (SPEC Sec. 4.1).
 
-    Zero host-device syncs.
-
-    Args:
-        mass: `[H_kv, C]` fp32 well masses (modified in place on monopoly release).
-        attn_ema: `[H_kv, C]` fp32 EMA of post-softmax attention weights.
-        monopoly_steps: `[H_kv, C]` int32 consecutive monopoly step counter.
-        valid_mask: `[H_kv, C]` bool active well mask.
-        step_gist_attn: `[H_kv, C]` fp32 attention weights received by each well this step.
-        cfg: Isolated heuristics configuration.
+    Zero host-device syncs; uses a single fused `@triton.jit` kernel on CUDA.
     """
+    h_kv, cap = mass.shape
+    if (
+        mass.is_cuda
+        and cap <= 2048
+        and mass.is_contiguous()
+        and attn_ema.is_contiguous()
+        and monopoly_steps.is_contiguous()
+        and valid_mask.is_contiguous()
+    ):
+        attn_c = step_gist_attn if step_gist_attn.is_contiguous() else step_gist_attn.contiguous()
+        block_c = triton.next_power_of_2(cap)
+        _sgf_monopoly_inplace_kernel[(h_kv,)](
+            mass,
+            attn_ema,
+            monopoly_steps,
+            valid_mask,
+            attn_c,
+            mass.stride(0),
+            cap,
+            cfg.attn_ema_decay,
+            cfg.monopoly_attn_threshold,
+            cfg.monopoly_max_steps,
+            BLOCK_C=block_c,
+            num_warps=4,
+        )
+        return
+
     masked_attn = torch.where(valid_mask, step_gist_attn, torch.zeros_like(step_gist_attn))
 
     # Update EMA: (1 - decay) * ema + decay * step_attn

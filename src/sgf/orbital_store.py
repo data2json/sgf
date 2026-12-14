@@ -29,11 +29,58 @@ from sgf.heuristics import should_admit_statement
 
 _STOPWORDS: frozenset[str] = frozenset(
     {
-        "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from",
-        "has", "have", "he", "her", "his", "i", "in", "is", "it", "its", "me",
-        "my", "no", "not", "of", "on", "or", "our", "she", "so", "that", "the",
-        "their", "them", "they", "this", "to", "us", "was", "we", "were", "what",
-        "when", "where", "which", "who", "why", "will", "with", "you", "your",
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "but",
+        "by",
+        "for",
+        "from",
+        "has",
+        "have",
+        "he",
+        "her",
+        "his",
+        "i",
+        "in",
+        "is",
+        "it",
+        "its",
+        "me",
+        "my",
+        "no",
+        "not",
+        "of",
+        "on",
+        "or",
+        "our",
+        "she",
+        "so",
+        "that",
+        "the",
+        "their",
+        "them",
+        "they",
+        "this",
+        "to",
+        "us",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "you",
+        "your",
     }
 )
 
@@ -41,9 +88,7 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _SPLIT_RE = re.compile(r"(?<=[.!?;])\s+|\n+")
 
 # Assignment / entity-attribute patterns
-_ASSIGN_RE = re.compile(
-    r"\b([A-Za-z][A-Za-z0-9_]{0,31})\s*(?::=|=|:)\s*([A-Za-z0-9_.\-'\"]+)"
-)
+_ASSIGN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]{0,31})\s*(?::=|=|:)\s*([A-Za-z0-9_.\-'\"]+)")
 _OF_IS_RE = re.compile(
     r"\b(?:the\s+)?([A-Za-z][A-Za-z0-9_ ]{1,24}?)\s+(?:of|for)\s+"
     r"([A-Za-z][A-Za-z0-9_-]{1,31})\s+(?:is|was|equals|now\s+is)\s+([^\s.,;]+)",
@@ -347,9 +392,7 @@ class OrbitalStore:
         Compact inverted index and metadata remain in RAM so disk-paged records
         stay selectable in Stage 1. Returns the number of evicted records.
         """
-        budget = (
-            self.heuristics.ram_index_budget_bytes if max_ram_bytes is None else max_ram_bytes
-        )
+        budget = self.heuristics.ram_index_budget_bytes if max_ram_bytes is None else max_ram_bytes
         evicted = 0
         while self._lru and self._lru_bytes > budget:
             _, rec = self._lru.popitem(last=False)

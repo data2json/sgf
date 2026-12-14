@@ -18,10 +18,54 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
 from transformers.cache_utils import DynamicCache
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from sgf.config import SGFConfig
 from sgf.field import SGFFieldLayer
 from sgf.rope import apply_rope_pos, invert_rope_pos
+from sgf.triton_attn import sgf_triton_attention
+
+_SGF_TRITON_ATTN_NAME = "sgf_triton"
+_SGF_TRITON_REGISTERED = False
+
+
+def _ensure_sgf_triton_registered() -> None:
+    """Register `sgf_triton` in Hugging Face `ALL_ATTENTION_FUNCTIONS` once."""
+    global _SGF_TRITON_REGISTERED
+    if _SGF_TRITON_REGISTERED:
+        return
+
+    def _sgf_hf_attention_forward(
+        module: nn.Module,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        attention_mask: Tensor | None,
+        dropout: float = 0.0,
+        scaling: float | None = None,
+        **kwargs: Any,
+    ) -> tuple[Tensor, None]:
+        sgf_cache: SGFCache | None = getattr(module, "_sgf_attached_cache", None)
+        layer_idx: int = int(getattr(module, "layer_idx", -1))
+        if sgf_cache is not None:
+            slot_bias = sgf_cache._active_slot_bias.pop(layer_idx, None)
+            if slot_bias is not None:
+                out = sgf_triton_attention(query, key, value, slot_bias, sm_scale=scaling)
+                return out.transpose(1, 2).contiguous(), None
+        return sdpa_attention_forward(
+            module,
+            query,
+            key,
+            value,
+            attention_mask,
+            dropout=dropout,
+            scaling=scaling,
+            **kwargs,
+        )
+
+    ALL_ATTENTION_FUNCTIONS.register(_SGF_TRITON_ATTN_NAME, _sgf_hf_attention_forward)
+    _SGF_TRITON_REGISTERED = True
 
 
 def _resolve_text_config(model_config: Any) -> Any:
@@ -88,9 +132,7 @@ class SGFCache(DynamicCache):
         self.num_attention_heads: int = int(tc.num_attention_heads)
         self.num_kv_heads: int = int(tc.num_key_value_heads)
         self.num_kv_groups: int = self.num_attention_heads // self.num_kv_heads
-        self.head_dim: int = int(
-            getattr(tc, "head_dim", tc.hidden_size // tc.num_attention_heads)
-        )
+        self.head_dim: int = int(getattr(tc, "head_dim", tc.hidden_size // tc.num_attention_heads))
 
         self.global_layer_indices: list[int] = get_global_layer_indices(model_config)
         self._last_global_layer: int = (
@@ -103,7 +145,33 @@ class SGFCache(DynamicCache):
         self._pending_token_ids: Tensor | None = None
         self._last_q_probe: dict[int, Tensor] = {}
         self._last_mask_row: dict[int, Tensor] = {}
+        self._active_slot_bias: dict[int, Tensor] = {}
         self._hook_handles: list[RemovableHandle] = []
+        self._hooked_modules: list[nn.Module] = []
+        self._prev_attn_impl: str | None = None
+        self._use_triton_attn: bool = self.device.type == "cuda" and self.head_dim in (
+            64,
+            128,
+            256,
+        )
+        slot_cap = (
+            self.sgf_config.max_anchor_size
+            + self.sgf_config.well_capacity
+            + self.sgf_config.recalled_max
+            + self.sgf_config.bridge_size
+            + self.sgf_config.window_size
+            + 4096
+        )
+        self._slot_bias_bufs: dict[int, Tensor] = (
+            {
+                idx: torch.zeros(
+                    (1, self.num_kv_heads, slot_cap), dtype=torch.float32, device=self.device
+                )
+                for idx in self.global_layer_indices
+            }
+            if self._use_triton_attn
+            else {}
+        )
 
         self.field_layers: dict[int, SGFFieldLayer] = {
             idx: SGFFieldLayer(
@@ -308,9 +376,7 @@ class SGFCache(DynamicCache):
                     layer.window_k[:, :keep, :].copy_(layer.window_k[:, shift:w_max, :].clone())
                     layer.window_v[:, :keep, :].copy_(layer.window_v[:, shift:w_max, :].clone())
                     layer.window_pos[:keep].copy_(layer.window_pos[shift:w_max].clone())
-                    layer.window_token_ids[:keep].copy_(
-                        layer.window_token_ids[shift:w_max].clone()
-                    )
+                    layer.window_token_ids[:keep].copy_(layer.window_token_ids[shift:w_max].clone())
 
                 layer.window_k[:, keep:w_max, :].copy_(k_pre[:, cursor : cursor + shift, :])
                 layer.window_v[:, keep:w_max, :].copy_(v[:, cursor : cursor + shift, :])
@@ -362,9 +428,9 @@ class SGFCache(DynamicCache):
             a_len = layer.anchor_len
             c_len = self.sgf_config.well_capacity
             gist_probs = probs[0, :, 0, a_len : a_len + c_len]
-            step_gist_attn = gist_probs.view(
-                self.num_kv_heads, self.num_kv_groups, c_len
-            ).mean(dim=1)
+            step_gist_attn = gist_probs.view(self.num_kv_heads, self.num_kv_groups, c_len).mean(
+                dim=1
+            )
             layer.update_monopoly(step_gist_attn)
 
         # 2. De-rotate current keys to pre-RoPE and ingest into resident tiers
@@ -415,24 +481,67 @@ class SGFCache(DynamicCache):
 
         return mask
 
+    def build_slot_bias(self, layer_idx: int, q_len: int) -> Tensor:
+        """Build compact `[1, H_kv, K_total]` fp32 slot bias (zero 4D `[Q, K]` allocation)."""
+        layer = self.field_layers[layer_idx]
+        a = layer.anchor_len
+        c = self.sgf_config.well_capacity
+        tail = layer.recalled_len + layer.bridge_len + layer.window_len
+        k_total = a + c + tail + q_len
+
+        buf = self._slot_bias_bufs.get(layer_idx)
+        if buf is None or k_total > buf.shape[2]:
+            new_cap = max(k_total, (buf.shape[2] * 2) if buf is not None else 4096)
+            buf = torch.zeros(
+                (1, self.num_kv_heads, new_cap), dtype=torch.float32, device=self.device
+            )
+            self._slot_bias_bufs[layer_idx] = buf
+
+        view = buf[:, :, :k_total]
+        view.zero_()
+        view[0, :, a : a + c].copy_(layer.get_gist_logit_bias())
+        return view
+
     def attach_to_model(self, model: nn.Module) -> list[RemovableHandle]:
         """Register forward pre-hooks on global attention modules to inject SGF logit bias."""
         self.detach()
 
         attn_impl = str(getattr(self.text_config, "_attn_implementation", "sdpa"))
-        if "flash_attention" in attn_impl:
+        if not self._use_triton_attn and "flash_attention" in attn_impl:
             raise ValueError(
-                f"SGFCache requires 'sdpa' or 'eager' attention to honor dense +ln(M_i) and -inf "
-                f"additive masks, but model uses attn_implementation={attn_impl!r}."
+                f"SGFCache requires 'sdpa' or 'eager' attention on CPU / non-Triton head_dim "
+                f"to honor +ln(M_i) and -inf additive masks, got attn_implementation={attn_impl!r}."
             )
+
+        if self._use_triton_attn:
+            _ensure_sgf_triton_registered()
+            self._prev_attn_impl = attn_impl
+            self.text_config._attn_implementation = _SGF_TRITON_ATTN_NAME
+            # Pre-warm Triton Q=1 and Q=16 kernels upfront so streaming VRAM stays flat
+            wq1 = torch.zeros(
+                (1, self.num_attention_heads, 1, self.head_dim),
+                device=self.device,
+                dtype=self.dtype,
+            )
+            wq32 = torch.zeros(
+                (1, self.num_attention_heads, 32, self.head_dim),
+                device=self.device,
+                dtype=self.dtype,
+            )
+            wk = torch.zeros(
+                (1, self.num_kv_heads, 64, self.head_dim),
+                device=self.device,
+                dtype=self.dtype,
+            )
+            wb = torch.zeros((1, self.num_kv_heads, 64), device=self.device, dtype=torch.float32)
+            sgf_triton_attention(wq1, wk, wk, wb)
+            sgf_triton_attention(wq32, wk, wk, wb)
 
         # Sync inv_freq from the live model if present
         base_model = getattr(model, "model", model)
         rotary_emb = getattr(base_model, "rotary_emb", None)
         if rotary_emb is not None and hasattr(rotary_emb, "inv_freq"):
-            self.inv_freq = rotary_emb.inv_freq.detach().to(
-                device=self.device, dtype=torch.float32
-            )
+            self.inv_freq = rotary_emb.inv_freq.detach().to(device=self.device, dtype=torch.float32)
 
         layers_mod = getattr(base_model, "layers", None)
         if layers_mod is None:
@@ -443,6 +552,9 @@ class SGFCache(DynamicCache):
             attn_mod = getattr(decoder_layer, "self_attn", None)
             if attn_mod is None:
                 continue
+            if self._use_triton_attn:
+                attn_mod._sgf_attached_cache = self
+                self._hooked_modules.append(attn_mod)
 
             def _make_pre_hook(
                 layer_index: int,
@@ -459,11 +571,22 @@ class SGFCache(DynamicCache):
                         kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
                     )
                     q_len = hidden_states.shape[1]
-                    sgf_mask = self.build_attention_bias(
-                        layer_idx=layer_index,
-                        q_len=q_len,
-                        dtype=hidden_states.dtype,
-                    )
+                    if self._use_triton_attn:
+                        slot_bias = self.build_slot_bias(layer_idx=layer_index, q_len=q_len)
+                        self._active_slot_bias[layer_index] = slot_bias
+                        mask_row_1 = slot_bias.repeat_interleave(
+                            self.num_kv_groups, dim=1
+                        ).unsqueeze(2)
+                        sgf_mask_out: Tensor | None = None
+                    else:
+                        dense_mask = self.build_attention_bias(
+                            layer_idx=layer_index,
+                            q_len=q_len,
+                            dtype=hidden_states.dtype,
+                        )
+                        mask_row_1 = dense_mask[:, :, -1:, :]
+                        sgf_mask_out = dense_mask
+
                     # Compute 1-token last-query probe for live attn_ema & monopoly release
                     q_proj = getattr(_module, "q_proj", None)
                     if q_proj is not None:
@@ -488,10 +611,10 @@ class SGFCache(DynamicCache):
                         )
                         q_last = apply_rope_pos(q_last, q_pos_last, self.inv_freq)
                         self._last_q_probe[layer_index] = q_last.detach()
-                        self._last_mask_row[layer_index] = sgf_mask[:, :, -1:, :].detach()
+                        self._last_mask_row[layer_index] = mask_row_1.detach()
 
                     new_kwargs = dict(kwargs)
-                    new_kwargs["attention_mask"] = sgf_mask
+                    new_kwargs["attention_mask"] = sgf_mask_out
                     return args, new_kwargs
 
                 return _pre_hook
@@ -502,7 +625,15 @@ class SGFCache(DynamicCache):
         return self._hook_handles
 
     def detach(self) -> None:
-        """Remove all registered forward pre-hooks."""
+        """Remove all registered forward pre-hooks and restore prior attention backend."""
         for handle in self._hook_handles:
             handle.remove()
         self._hook_handles.clear()
+        for mod in self._hooked_modules:
+            if hasattr(mod, "_sgf_attached_cache"):
+                delattr(mod, "_sgf_attached_cache")
+        self._hooked_modules.clear()
+        self._active_slot_bias.clear()
+        if self._prev_attn_impl is not None:
+            self.text_config._attn_implementation = self._prev_attn_impl
+            self._prev_attn_impl = None

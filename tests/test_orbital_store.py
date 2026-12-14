@@ -46,9 +46,7 @@ def test_surprisal_gate_admits_passkey_and_drops_filler() -> None:
         n_needle = len(tok.encode(needle))
 
         # Low surprisal on filler (1.2 nats), high surprisal on passkey (7.5 nats)
-        surprisals = torch.cat(
-            [torch.full((n_filler,), 1.2), torch.full((n_needle,), 7.5)]
-        )
+        surprisals = torch.cat([torch.full((n_filler,), 1.2), torch.full((n_needle,), 7.5)])
         admitted = store.ingest_text(
             text=full,
             token_surprisals=surprisals,

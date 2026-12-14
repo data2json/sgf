@@ -141,9 +141,7 @@ class OrbitalRecall:
                 use_cache=True,
             )
 
-        slice_pos = torch.arange(
-            slice_start, slice_end, device=cache.device, dtype=torch.float32
-        )
+        slice_pos = torch.arange(slice_start, slice_end, device=cache.device, dtype=torch.float32)
         extracted: dict[int, tuple[Tensor, Tensor]] = {}
         for layer_idx in cache.global_layer_indices:
             layer_cache: Any = scratch.layers[layer_idx]
