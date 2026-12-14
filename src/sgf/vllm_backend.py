@@ -502,8 +502,11 @@ class SGFSessionPool:
         self.dec_tail_pos: Tensor = torch.empty(
             (16, tail_cap), dtype=torch.float32, device=self.device
         )
-        self.dec_meta_cpu: Tensor = torch.zeros((16, 5), dtype=torch.int32, device="cpu")
         self.dec_meta_gpu: Tensor = torch.zeros((16, 5), dtype=torch.int32, device=self.device)
+        self.dec_meta_cpu: Tensor = torch.zeros(
+            (16, 5), dtype=torch.int32, device="cpu", pin_memory=(self.device.type == "cuda")
+        )
+        self.dec_meta_cpu_list: Any = self.dec_meta_cpu.numpy()
         self.q_shift_buf: Tensor = torch.empty((16, 64, head_dim), dtype=dtype, device=self.device)
         self.k_shift_buf: Tensor = torch.empty(
             (16, num_kv_heads, head_dim), dtype=dtype, device=self.device
@@ -1744,7 +1747,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             )
             self.pool._mono_cache_key = None
 
-        cache_key = (tuple(ly.mass.data_ptr() for ly in layers), tuple(g_offsets))
+        cache_key = (tuple(id(ly) for ly in layers), tuple(g_offsets))
         if self.pool._mono_cache_key != cache_key:
             ptrs_cpu = self.pool.mono_ptrs_cpu
             goff_cpu = self.pool.mono_goff_cpu
@@ -1940,6 +1943,13 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             self.pool.dec_meta_gpu = torch.zeros(
                 (new_b, 5), dtype=torch.int32, device=self.pool.device
             )
+            self.pool.dec_meta_cpu = torch.zeros(
+                (new_b, 5),
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=(self.pool.device.type == "cuda"),
+            )
+            self.pool.dec_meta_cpu_list = self.pool.dec_meta_cpu.numpy()
             self.pool.q_shift_buf = torch.empty(
                 (new_b, max(self.num_heads, self.pool.q_shift_buf.shape[1]), self.head_size),
                 dtype=self.pool.dtype,
@@ -2085,8 +2095,15 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                         g_end,
                     )
 
-            meta_cpu_t = torch.tensor(flat_meta, dtype=torch.int32).view(bsz, 5)
-            self.pool.dec_meta_gpu[:bsz].copy_(meta_cpu_t, non_blocking=True)
+            meta_np = self.pool.dec_meta_cpu_list
+            for i in range(bsz):
+                base_i = i * 5
+                meta_np[i, 0] = flat_meta[base_i]
+                meta_np[i, 1] = flat_meta[base_i + 1]
+                meta_np[i, 2] = flat_meta[base_i + 2]
+                meta_np[i, 3] = flat_meta[base_i + 3]
+                meta_np[i, 4] = flat_meta[base_i + 4]
+            self.pool.dec_meta_gpu[:bsz].copy_(self.pool.dec_meta_cpu[:bsz], non_blocking=True)
             if (
                 all_deltas_in_lut
                 and self.pool.device.type == "cuda"
