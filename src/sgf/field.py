@@ -6,8 +6,6 @@ Implements SPEC Sec. 3.2–3.4 with zero host-device synchronizations in hot loo
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
 from torch import Tensor
 
 from sgf.config import SGFConfig
@@ -17,127 +15,7 @@ from sgf.heuristics import (
     update_attn_and_monopoly,
 )
 
-_WARMED_MERGE_KERNELS: set[tuple[int, int, int, torch.dtype]] = set()
-
-
-@triton.jit  # type: ignore[untyped-decorator]
-def _sgf_absorb_scatter_kernel(  # type: ignore[no-untyped-def]
-    K_in_ptr,
-    V_in_ptr,
-    Pos_in_ptr,
-    TokenIds_ptr,
-    SinkLut_ptr,
-    Codebook_ptr,
-    CbInit_ptr,
-    Kappa_ptr,
-    Nu_ptr,
-    Mass_ptr,
-    Pos_ptr,
-    Attn_ptr,
-    Mono_ptr,
-    Topic_ptr,
-    Valid_ptr,
-    stride_kih,
-    stride_kim,
-    stride_kid,
-    stride_vih,
-    stride_vim,
-    stride_vid,
-    stride_pim,
-    stride_tid,
-    m,
-    cap,
-    vocab_size,
-    use_sink_filter,
-    cosine_eps,
-    eta,
-    HEAD_DIM: tl.constexpr,
-    K_TOPICS: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-) -> None:
-    pid_h = tl.program_id(0)
-    offs_m = tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, HEAD_DIM)
-    mask_m = offs_m < m
-
-    if use_sink_filter != 0:
-        tids = tl.load(TokenIds_ptr + offs_m * stride_tid, mask=mask_m, other=-1).to(tl.int64)
-        valid_tid = mask_m & (tids >= 0) & (tids < vocab_size)
-        safe_tid = tl.where(valid_tid, tids, 0)
-        is_sink = tl.load(SinkLut_ptr + safe_tid, mask=valid_tid, other=False).to(tl.int1)
-        keep_m = mask_m & (~is_sink)
-    else:
-        keep_m = mask_m
-
-    k_in = tl.load(
-        K_in_ptr + pid_h * stride_kih + offs_m[:, None] * stride_kim + offs_d[None, :] * stride_kid,
-        mask=mask_m[:, None],
-        other=0.0,
-    ).to(tl.float32)
-    v_in = tl.load(
-        V_in_ptr + pid_h * stride_vih + offs_m[:, None] * stride_vim + offs_d[None, :] * stride_vid,
-        mask=mask_m[:, None],
-        other=0.0,
-    )
-    pos_in = tl.load(Pos_in_ptr + offs_m * stride_pim, mask=mask_m, other=0.0).to(tl.float32)
-
-    k_norm = k_in / (tl.sqrt(tl.sum(k_in * k_in, axis=1))[:, None] + cosine_eps)
-
-    best_sim = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
-    best_topic = tl.zeros((BLOCK_M,), dtype=tl.int32)
-    cb_h_base = Codebook_ptr + pid_h * K_TOPICS * HEAD_DIM
-
-    for t in tl.static_range(0, K_TOPICS):
-        cb_t = tl.load(cb_h_base + t * HEAD_DIM + offs_d).to(tl.float32)
-        cb_t_norm = cb_t / (tl.sqrt(tl.sum(cb_t * cb_t, axis=0)) + cosine_eps)
-        sim_t = tl.sum(k_norm * cb_t_norm[None, :], axis=1)
-        better = sim_t > best_sim
-        best_sim = tl.where(better, sim_t, best_sim)
-        best_topic = tl.where(better, t, best_topic)
-
-    for t in tl.static_range(0, K_TOPICS):
-        win_mask = keep_m & (best_topic == t)
-        cnt = tl.sum(win_mask.to(tl.float32), axis=0)
-        sum_t = tl.sum(tl.where(win_mask[:, None], k_in, 0.0), axis=0)
-        mean_t = sum_t / tl.maximum(cnt, 1.0)
-        init_ptr = CbInit_ptr + pid_h * K_TOPICS + t
-        is_init = tl.load(init_ptr).to(tl.int1)
-        cb_old = tl.load(cb_h_base + t * HEAD_DIM + offs_d).to(tl.float32)
-        cb_new = tl.where(is_init, (1.0 - eta) * cb_old + eta * mean_t, mean_t)
-        has_upd = cnt > 0.0
-        tl.store(cb_h_base + t * HEAD_DIM + offs_d, cb_new, mask=has_upd)
-        tl.store(init_ptr, True, mask=has_upd)
-
-    offs_c = tl.arange(0, BLOCK_C)
-    mask_c = offs_c < cap
-    s_base = pid_h * cap
-    valid_c = tl.load(Valid_ptr + s_base + offs_c, mask=mask_c, other=True).to(tl.int1)
-    is_free = mask_c & (~valid_c)
-    free_int = is_free.to(tl.int32)
-    free_rank = tl.cumsum(free_int, axis=0) - free_int
-
-    match = is_free[None, :] & (free_rank[None, :] == offs_m[:, None])
-    dest_idx = tl.min(tl.where(match, offs_c[None, :], cap), axis=1)
-    can_store = mask_m & (dest_idx < cap)
-
-    s_dst = s_base + dest_idx
-    tl.store(
-        Kappa_ptr + s_dst[:, None] * HEAD_DIM + offs_d[None, :],
-        k_in.to(Kappa_ptr.dtype.element_ty),
-        mask=can_store[:, None],
-    )
-    tl.store(
-        Nu_ptr + s_dst[:, None] * HEAD_DIM + offs_d[None, :],
-        v_in.to(Nu_ptr.dtype.element_ty),
-        mask=can_store[:, None],
-    )
-    tl.store(Mass_ptr + s_dst, tl.where(keep_m, 1.0, 0.0), mask=can_store)
-    tl.store(Pos_ptr + s_dst, pos_in, mask=can_store)
-    tl.store(Attn_ptr + s_dst, 0.0, mask=can_store)
-    tl.store(Mono_ptr + s_dst, 0, mask=can_store)
-    tl.store(Topic_ptr + s_dst, best_topic.to(tl.int16), mask=can_store)
-    tl.store(Valid_ptr + s_dst, keep_m, mask=can_store)
+_WARMED_MERGE_KERNELS: set[tuple[int, torch.dtype]] = set()
 
 
 def compute_gist_frame_positions(
@@ -320,54 +198,13 @@ class SGFFieldLayer:
         self._merged_j_buf: Tensor = torch.zeros((h, c), dtype=torch.int32, device=device)
         self._best_leaf_buf: Tensor = torch.empty((h, c), dtype=torch.int64, device=device)
 
-        warm_b_m = triton.next_power_of_2(max(b_max, 16))
-        warm_b_c = triton.next_power_of_2(max(c, 16))
-        warm_key = (d, warm_b_m, warm_b_c, dtype)
+        warm_key = (d, dtype)
         if (
             device.type == "cuda"
             and d in (32, 64, 128, 256)
-            and warm_b_m <= 64
-            and warm_b_c <= 512
-            and k_topics <= 32
             and warm_key not in _WARMED_MERGE_KERNELS
         ):
             _WARMED_MERGE_KERNELS.add(warm_key)
-            _sgf_absorb_scatter_kernel[(h,)](
-                self.bridge_k,
-                self.bridge_v,
-                self.bridge_pos,
-                self.bridge_token_ids,
-                self.sink_token_lut if self.sink_token_lut is not None else self.valid_mask,
-                self.codebook,
-                self.codebook_initialized,
-                self.kappa,
-                self.nu,
-                self.mass,
-                self.pos,
-                self.attn_ema,
-                self.monopoly_steps,
-                self.topic_id,
-                self.valid_mask,
-                self.bridge_k.stride(0),
-                self.bridge_k.stride(1),
-                self.bridge_k.stride(2),
-                self.bridge_v.stride(0),
-                self.bridge_v.stride(1),
-                self.bridge_v.stride(2),
-                self.bridge_pos.stride(0),
-                self.bridge_token_ids.stride(0),
-                0,
-                c,
-                int(self.sink_token_lut.shape[0]) if self.sink_token_lut is not None else 0,
-                0,
-                config.heuristics.cosine_eps,
-                config.heuristics.topic_ema_rate,
-                HEAD_DIM=d,
-                K_TOPICS=k_topics,
-                BLOCK_M=warm_b_m,
-                BLOCK_C=warm_b_c,
-                num_warps=4,
-            )
             compute_merge_nearest_neighbors(
                 self.kappa,
                 self.mass,
@@ -505,104 +342,46 @@ class SGFFieldLayer:
             )
 
         h_kv = self.num_kv_heads
-        c = self.config.well_capacity
-        k_topics = self.config.heuristics.num_topics
-        block_m = triton.next_power_of_2(max(self.config.bridge_size, 16))
-        block_c = triton.next_power_of_2(max(c, 16))
 
+        # 1. Sink filter
         if (
-            self.device.type == "cuda"
-            and self.head_dim in (32, 64, 128, 256)
-            and m <= block_m <= 64
-            and block_c <= 512
-            and k_topics <= 32
+            self.config.enable_sink_filter
+            and self.sink_token_lut is not None
+            and token_ids is not None
         ):
-            use_sink = int(
-                self.config.enable_sink_filter
-                and self.sink_token_lut is not None
-                and token_ids is not None
-            )
-            tid_t = token_ids if token_ids is not None else self.bridge_token_ids
-            lut_t = self.sink_token_lut if self.sink_token_lut is not None else self.valid_mask
-            vocab_sz = int(self.sink_token_lut.shape[0]) if self.sink_token_lut is not None else 0
-            _sgf_absorb_scatter_kernel[(h_kv,)](
-                k_pre,
-                v,
-                positions,
-                tid_t,
-                lut_t,
-                self.codebook,
-                self.codebook_initialized,
-                self.kappa,
-                self.nu,
-                self.mass,
-                self.pos,
-                self.attn_ema,
-                self.monopoly_steps,
-                self.topic_id,
-                self.valid_mask,
-                k_pre.stride(0),
-                k_pre.stride(1),
-                k_pre.stride(2),
-                v.stride(0),
-                v.stride(1),
-                v.stride(2),
-                positions.stride(0),
-                tid_t.stride(0),
-                m,
-                c,
-                vocab_sz,
-                use_sink,
-                self.config.heuristics.cosine_eps,
-                self.config.heuristics.topic_ema_rate,
-                HEAD_DIM=self.head_dim,
-                K_TOPICS=k_topics,
-                BLOCK_M=block_m,
-                BLOCK_C=block_c,
-                num_warps=4,
-            )
+            valid_tid = (token_ids >= 0) & (token_ids < self.sink_token_lut.shape[0])
+            safe_tid = token_ids.clamp(min=0, max=self.sink_token_lut.shape[0] - 1)
+            is_sink = valid_tid & self.sink_token_lut[safe_tid]
+            keep_1d = ~is_sink
         else:
-            # 1. Sink filter
-            if (
-                self.config.enable_sink_filter
-                and self.sink_token_lut is not None
-                and token_ids is not None
-            ):
-                valid_tid = (token_ids >= 0) & (token_ids < self.sink_token_lut.shape[0])
-                safe_tid = token_ids.clamp(min=0, max=self.sink_token_lut.shape[0] - 1)
-                is_sink = valid_tid & self.sink_token_lut[safe_tid]
-                keep_1d = ~is_sink
-            else:
-                keep_1d = torch.ones((m,), dtype=torch.bool, device=self.device)
+            keep_1d = torch.ones((m,), dtype=torch.bool, device=self.device)
 
-            keep_mask = keep_1d.unsqueeze(0).expand(h_kv, m)
+        keep_mask = keep_1d.unsqueeze(0).expand(h_kv, m)
 
-            # 2. Assign topics and update codebook
-            topics = self._assign_and_update_topics(k_pre, keep_mask)
+        # 2. Assign topics and update codebook
+        topics = self._assign_and_update_topics(k_pre, keep_mask)
 
-            # 3. Find m unoccupied slots per head without nonzero() sync
-            free_order = (
-                (~self.valid_mask)
-                .to(dtype=torch.int32)
-                .argsort(dim=-1, descending=True, stable=True)
-            )
-            dest_idx = free_order[:, :m]  # [H_kv, m]
-            dest_idx_vec = dest_idx.unsqueeze(-1).expand(-1, -1, self.head_dim)
+        # 3. Find m unoccupied slots per head without nonzero() sync
+        free_order = (
+            (~self.valid_mask).to(dtype=torch.int32).argsort(dim=-1, descending=True, stable=True)
+        )
+        dest_idx = free_order[:, :m]  # [H_kv, m]
+        dest_idx_vec = dest_idx.unsqueeze(-1).expand(-1, -1, self.head_dim)
 
-            pos_exp = positions.to(dtype=torch.float32).unsqueeze(0).expand(h_kv, m)
-            ones_m = torch.ones((h_kv, m), dtype=torch.float32, device=self.device)
-            zeros_f = torch.zeros((h_kv, m), dtype=torch.float32, device=self.device)
-            zeros_i = torch.zeros((h_kv, m), dtype=torch.int32, device=self.device)
+        pos_exp = positions.to(dtype=torch.float32).unsqueeze(0).expand(h_kv, m)
+        ones_m = torch.ones((h_kv, m), dtype=torch.float32, device=self.device)
+        zeros_f = torch.zeros((h_kv, m), dtype=torch.float32, device=self.device)
+        zeros_i = torch.zeros((h_kv, m), dtype=torch.int32, device=self.device)
 
-            # Scatter incoming tokens into free slots (only mark valid where keep_mask is True)
-            self.kappa.scatter_(dim=1, index=dest_idx_vec, src=k_pre.to(dtype=self.dtype))
-            self.nu.scatter_(dim=1, index=dest_idx_vec, src=v.to(dtype=self.dtype))
-            self.mass.scatter_(dim=1, index=dest_idx, src=torch.where(keep_mask, ones_m, zeros_f))
-            self.pos.scatter_(dim=1, index=dest_idx, src=pos_exp)
-            self.attn_ema.scatter_(dim=1, index=dest_idx, src=zeros_f)
-            self.monopoly_steps.scatter_(dim=1, index=dest_idx, src=zeros_i)
-            self.topic_id.scatter_(dim=1, index=dest_idx, src=topics)
-            self.valid_mask.scatter_(dim=1, index=dest_idx, src=keep_mask)
+        # Scatter incoming tokens into free slots (only mark valid where keep_mask is True)
+        self.kappa.scatter_(dim=1, index=dest_idx_vec, src=k_pre.to(dtype=self.dtype))
+        self.nu.scatter_(dim=1, index=dest_idx_vec, src=v.to(dtype=self.dtype))
+        self.mass.scatter_(dim=1, index=dest_idx, src=torch.where(keep_mask, ones_m, zeros_f))
+        self.pos.scatter_(dim=1, index=dest_idx, src=pos_exp)
+        self.attn_ema.scatter_(dim=1, index=dest_idx, src=zeros_f)
+        self.monopoly_steps.scatter_(dim=1, index=dest_idx, src=zeros_i)
+        self.topic_id.scatter_(dim=1, index=dest_idx, src=topics)
+        self.valid_mask.scatter_(dim=1, index=dest_idx, src=keep_mask)
 
         # 4. Merge back down to N_wells only when upper-bound active count exceeds N_wells
         self._max_active_wells += m
