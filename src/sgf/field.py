@@ -6,6 +6,8 @@ Implements SPEC Sec. 3.2–3.4 with zero host-device synchronizations in hot loo
 from __future__ import annotations
 
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor
 
 from sgf.config import SGFConfig
@@ -15,7 +17,345 @@ from sgf.heuristics import (
     update_attn_and_monopoly,
 )
 
-_WARMED_MERGE_KERNELS: set[tuple[int, torch.dtype]] = set()
+_WARMED_MERGE_KERNELS: set[tuple[int, int, int, torch.dtype]] = set()
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_find_free_and_zero_topics_kernel(  # type: ignore[no-untyped-def]
+    Valid_ptr,
+    FreeIdx_ptr,
+    TopicCnt_ptr,
+    cap,
+    b_max,
+    k_topics,
+    BLOCK_C: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+) -> None:
+    pid_h = tl.program_id(0)
+    offs_k = tl.arange(0, BLOCK_K)
+    tl.store(TopicCnt_ptr + pid_h * k_topics + offs_k, 0.0, mask=offs_k < k_topics)
+
+    offs_c = tl.arange(0, BLOCK_C)
+    mask_c = offs_c < cap
+    valid_c = tl.load(Valid_ptr + pid_h * cap + offs_c, mask=mask_c, other=True).to(tl.int1)
+    is_free = mask_c & (~valid_c)
+    free_int = is_free.to(tl.int32)
+    free_rank = tl.cumsum(free_int, axis=0) - free_int
+    tl.store(
+        FreeIdx_ptr + pid_h * b_max + free_rank,
+        offs_c.to(tl.int32),
+        mask=is_free & (free_rank < b_max),
+    )
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_token_topic_and_scatter_kernel(  # type: ignore[no-untyped-def]
+    K_in_ptr,
+    V_in_ptr,
+    Pos_in_ptr,
+    TokenIds_ptr,
+    SinkLut_ptr,
+    Codebook_ptr,
+    FreeIdx_ptr,
+    TopicSum_ptr,
+    TopicCnt_ptr,
+    Kappa_ptr,
+    Nu_ptr,
+    Mass_ptr,
+    Pos_ptr,
+    Attn_ptr,
+    Mono_ptr,
+    Topic_ptr,
+    Valid_ptr,
+    stride_kih,
+    stride_kim,
+    stride_kid,
+    stride_vih,
+    stride_vim,
+    stride_vid,
+    stride_pim,
+    stride_tid,
+    m,
+    cap,
+    b_max,
+    k_topics,
+    vocab_size,
+    use_sink_filter,
+    cosine_eps,
+    HEAD_DIM: tl.constexpr,
+) -> None:
+    pid_m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    if pid_m >= m:
+        return
+
+    if use_sink_filter != 0:
+        tid = tl.load(TokenIds_ptr + pid_m * stride_tid).to(tl.int64)
+        valid_tid = (tid >= 0) & (tid < vocab_size)
+        safe_tid = tl.where(valid_tid, tid, 0)
+        is_sink = tl.load(SinkLut_ptr + safe_tid, mask=valid_tid, other=False).to(tl.int1)
+        keep = ~is_sink
+    else:
+        keep = True
+
+    offs_d = tl.arange(0, HEAD_DIM)
+    k_in = tl.load(
+        K_in_ptr + pid_h * stride_kih + pid_m * stride_kim + offs_d * stride_kid
+    ).to(tl.float32)
+    v_in = tl.load(V_in_ptr + pid_h * stride_vih + pid_m * stride_vim + offs_d * stride_vid)
+    pos_in = tl.load(Pos_in_ptr + pid_m * stride_pim).to(tl.float32)
+
+    k_norm = k_in / (tl.sqrt(tl.sum(k_in * k_in, axis=0)) + cosine_eps)
+    cb_h_base = Codebook_ptr + pid_h * k_topics * HEAD_DIM
+
+    best_sim = -1.0e30
+    best_topic = 0
+    for t in range(0, k_topics):
+        cb_t = tl.load(cb_h_base + t * HEAD_DIM + offs_d).to(tl.float32)
+        cb_norm = cb_t / (tl.sqrt(tl.sum(cb_t * cb_t, axis=0)) + cosine_eps)
+        sim = tl.sum(k_norm * cb_norm, axis=0)
+        if sim > best_sim:
+            best_sim = sim
+            best_topic = t
+
+    if keep:
+        sum_base = TopicSum_ptr + (pid_h * k_topics + best_topic) * HEAD_DIM
+        tl.atomic_add(sum_base + offs_d, k_in)
+        tl.atomic_add(TopicCnt_ptr + pid_h * k_topics + best_topic, 1.0)
+
+    dest = tl.load(FreeIdx_ptr + pid_h * b_max + pid_m).to(tl.int64)
+    if dest < cap:
+        s_dst = pid_h * cap + dest
+        tl.store(
+            Kappa_ptr + s_dst * HEAD_DIM + offs_d,
+            k_in.to(Kappa_ptr.dtype.element_ty),
+        )
+        tl.store(
+            Nu_ptr + s_dst * HEAD_DIM + offs_d,
+            v_in.to(Nu_ptr.dtype.element_ty),
+        )
+        tl.store(Mass_ptr + s_dst, tl.where(keep, 1.0, 0.0))
+        tl.store(Pos_ptr + s_dst, pos_in)
+        tl.store(Attn_ptr + s_dst, 0.0)
+        tl.store(Mono_ptr + s_dst, 0)
+        tl.store(Topic_ptr + s_dst, best_topic.to(tl.int16))
+        tl.store(Valid_ptr + s_dst, keep)
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_update_codebook_ema_kernel(  # type: ignore[no-untyped-def]
+    Codebook_ptr,
+    CbInit_ptr,
+    TopicSum_ptr,
+    TopicCnt_ptr,
+    k_topics,
+    eta,
+    HEAD_DIM: tl.constexpr,
+) -> None:
+    pid_t = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    offs_d = tl.arange(0, HEAD_DIM)
+    idx_tk = pid_h * k_topics + pid_t
+    sum_ptrs = TopicSum_ptr + idx_tk * HEAD_DIM + offs_d
+
+    cnt = tl.load(TopicCnt_ptr + idx_tk).to(tl.float32)
+    if cnt > 0.0:
+        sum_k = tl.load(sum_ptrs).to(tl.float32)
+        tl.store(sum_ptrs, 0.0)
+        mean_k = sum_k / cnt
+        cb_ptrs = Codebook_ptr + idx_tk * HEAD_DIM + offs_d
+        init_ptr = CbInit_ptr + idx_tk
+        is_init = tl.load(init_ptr).to(tl.int1)
+        cb_old = tl.load(cb_ptrs).to(tl.float32)
+        cb_new = tl.where(is_init, (1.0 - eta) * cb_old + eta * mean_k, mean_k)
+        tl.store(cb_ptrs, cb_new)
+        tl.store(init_ptr, True)
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_select_disjoint_pairs_kernel(  # type: ignore[no-untyped-def]
+    Valid_ptr,
+    NNCost_ptr,
+    NNIdx_ptr,
+    InDeg_ptr,
+    ScratchKey_ptr,
+    PairI_ptr,
+    PairJ_ptr,
+    NumPairs_ptr,
+    cap,
+    n_wells,
+    max_pairs,
+    BLOCK_C: tl.constexpr,
+) -> None:
+    pid_h = tl.program_id(0)
+    offs_c = tl.arange(0, BLOCK_C)
+    mask_c = offs_c < cap
+    h_off = pid_h * cap
+    scr_base = ScratchKey_ptr + pid_h * BLOCK_C
+    INF_KEY: tl.constexpr = 1 << 62
+
+    valid = tl.load(Valid_ptr + h_off + offs_c, mask=mask_c, other=False).to(tl.int1) & mask_c
+    n_active = tl.sum(valid.to(tl.int32), axis=0)
+    excess = tl.maximum(n_active - n_wells, 0)
+    if excess == 0:
+        tl.store(NumPairs_ptr + pid_h, 0)
+        return
+
+    nn_cost = tl.load(NNCost_ptr + h_off + offs_c, mask=valid, other=float("inf")).to(tl.float32)
+    nn_idx = tl.load(NNIdx_ptr + h_off + offs_c, mask=valid, other=0).to(tl.int32)
+    finite_valid = valid & (nn_cost < float("inf"))
+
+    nn_of_nn = tl.load(NNIdx_ptr + h_off + nn_idx, mask=finite_valid, other=-1).to(tl.int32)
+    in_mutual = finite_valid & (nn_of_nn == offs_c)
+    is_mutual_rep = in_mutual & (offs_c < nn_idx)
+
+    # Check if target j = nn_idx is itself in a mutual pair without extra barrier
+    safe_nn2 = tl.maximum(nn_of_nn, 0)
+    nn3 = tl.load(NNIdx_ptr + h_off + safe_nn2, mask=finite_valid & (nn_of_nn >= 0), other=-1).to(
+        tl.int32
+    )
+    cost_j = tl.load(NNCost_ptr + h_off + nn_idx, mask=finite_valid, other=float("inf")).to(
+        tl.float32
+    )
+    target_in_mutual = (cost_j < float("inf")) & (nn3 == nn_idx)
+
+    tl.store(InDeg_ptr + h_off + offs_c, 0, mask=mask_c)
+    tl.store(scr_base + offs_c, INF_KEY)
+    tl.debug_barrier()
+
+    tl.atomic_add(InDeg_ptr + h_off + nn_idx, 1, mask=finite_valid)
+    tl.debug_barrier()
+
+    in_deg = tl.load(InDeg_ptr + h_off + offs_c, mask=mask_c, other=1).to(tl.int32)
+    is_pure_leaf = finite_valid & (in_deg == 0)
+    is_leaf_cand = is_pure_leaf & (~target_in_mutual)
+
+    cost_bits = tl.maximum(nn_cost, 0.0).to(tl.int32, bitcast=True).to(tl.int64)
+    leaf_key = tl.where(is_leaf_cand, (cost_bits << 16) | offs_c.to(tl.int64), INF_KEY)
+    tl.atomic_min(scr_base + nn_idx, leaf_key, mask=is_leaf_cand)
+    tl.debug_barrier()
+
+    best_for_hub = tl.load(scr_base + nn_idx, mask=is_leaf_cand, other=INF_KEY)
+    is_best_leaf = is_leaf_cand & (leaf_key == best_for_hub)
+    is_t12 = is_mutual_rep | is_best_leaf
+
+    # Sibling pure-leaf fallback: sort remaining pure leaves by (nn_idx, cost_bits, slot)
+    is_rem_leaf = is_pure_leaf & (~is_best_leaf)
+    rem_key = tl.where(
+        is_rem_leaf,
+        (nn_idx.to(tl.int64) << 42) | (cost_bits << 10) | offs_c.to(tl.int64),
+        INF_KEY,
+    )
+    sorted_rem = tl.sort(rem_key, dim=0)
+    tl.debug_barrier()
+    tl.store(scr_base + offs_c, sorted_rem)
+    tl.debug_barrier()
+
+    half_mask = offs_c < (BLOCK_C // 2)
+    even_idx = tl.minimum(2 * offs_c, BLOCK_C - 2)
+    k0 = tl.load(scr_base + even_idx, mask=half_mask, other=INF_KEY)
+    k1 = tl.load(scr_base + even_idx + 1, mask=half_mask, other=INF_KEY)
+    sib_ok = half_mask & (k0 < INF_KEY) & (k1 < INF_KEY)
+    sib_i = (k0 & 0x3FF).to(tl.int32)
+    sib_j = (k1 & 0x3FF).to(tl.int32)
+    c0 = ((k0 >> 10) & 0x7FFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+    c1 = ((k1 >> 10) & 0x7FFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+    sib_cost_bits = tl.maximum(c0 + c1 + 1.0, 0.0).to(tl.int32, bitcast=True).to(tl.int64)
+    sib_cand_key = (sib_cost_bits << 20) | (sib_i.to(tl.int64) << 10) | sib_j.to(tl.int64)
+
+    t12_cand_key = tl.where(
+        is_t12,
+        (cost_bits << 20) | (offs_c.to(tl.int64) << 10) | nn_idx.to(tl.int64),
+        INF_KEY,
+    )
+    tl.debug_barrier()
+    tl.store(scr_base + offs_c, t12_cand_key)
+    tl.debug_barrier()
+    tl.store(scr_base + sib_i, sib_cand_key, mask=sib_ok)
+    tl.debug_barrier()
+
+    all_cand = tl.load(scr_base + offs_c)
+    sorted_cand = tl.sort(all_cand, dim=0)
+
+    take_limit = tl.minimum(excess, max_pairs)
+    do_take = (offs_c < take_limit) & (sorted_cand < INF_KEY)
+    out_i = ((sorted_cand >> 10) & 0x3FF).to(tl.int32)
+    out_j = (sorted_cand & 0x3FF).to(tl.int32)
+    p_base = pid_h * max_pairs
+    tl.store(PairI_ptr + p_base + offs_c, out_i, mask=do_take)
+    tl.store(PairJ_ptr + p_base + offs_c, out_j, mask=do_take)
+    n_take = tl.sum(do_take.to(tl.int32), axis=0)
+    tl.store(NumPairs_ptr + pid_h, n_take)
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_combine_pairs_kernel(  # type: ignore[no-untyped-def]
+    Kappa_ptr,
+    Nu_ptr,
+    Mass_ptr,
+    Pos_ptr,
+    Attn_ptr,
+    Topic_ptr,
+    Valid_ptr,
+    PairI_ptr,
+    PairJ_ptr,
+    NumPairs_ptr,
+    cap,
+    max_pairs,
+    sharpness_ratio,
+    HEAD_DIM: tl.constexpr,
+) -> None:
+    pid_p = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    n_pairs = tl.load(NumPairs_ptr + pid_h).to(tl.int32)
+    if pid_p >= n_pairs:
+        return
+
+    idx_i = tl.load(PairI_ptr + pid_h * max_pairs + pid_p).to(tl.int64)
+    idx_j = tl.load(PairJ_ptr + pid_h * max_pairs + pid_p).to(tl.int64)
+
+    si = pid_h * cap + idx_i
+    sj = pid_h * cap + idx_j
+    offs_d = tl.arange(0, HEAD_DIM)
+
+    m_i = tl.load(Mass_ptr + si).to(tl.float32)
+    p_i = tl.load(Pos_ptr + si).to(tl.float32)
+    a_i = tl.load(Attn_ptr + si).to(tl.float32)
+    t_i = tl.load(Topic_ptr + si).to(tl.int16)
+
+    m_j = tl.load(Mass_ptr + sj).to(tl.float32)
+    p_j = tl.load(Pos_ptr + sj).to(tl.float32)
+    a_j = tl.load(Attn_ptr + sj).to(tl.float32)
+    t_j = tl.load(Topic_ptr + sj).to(tl.int16)
+
+    k_i = tl.load(Kappa_ptr + si * HEAD_DIM + offs_d).to(tl.float32)
+    v_i = tl.load(Nu_ptr + si * HEAD_DIM + offs_d).to(tl.float32)
+    k_j = tl.load(Kappa_ptr + sj * HEAD_DIM + offs_d).to(tl.float32)
+    v_j = tl.load(Nu_ptr + sj * HEAD_DIM + offs_d).to(tl.float32)
+
+    m_tot = m_i + m_j
+    w_i = m_i / m_tot
+    w_j = m_j / m_tot
+
+    use_j = (m_i >= sharpness_ratio * m_j) & (p_j > p_i)
+    use_i = (m_j >= sharpness_ratio * m_i) & (p_i > p_j)
+
+    k_out = tl.where(use_j, k_j, tl.where(use_i, k_i, w_i * k_i + w_j * k_j))
+    v_out = tl.where(use_j, v_j, tl.where(use_i, v_i, w_i * v_i + w_j * v_j))
+    p_out = tl.where(use_j, p_j, tl.where(use_i, p_i, w_i * p_i + w_j * p_j))
+    a_out = w_i * a_i + w_j * a_j
+    t_heavy = tl.where(m_i >= m_j, t_i, t_j)
+    t_out = tl.where(use_j, t_j, tl.where(use_i, t_i, t_heavy))
+
+    tl.store(Kappa_ptr + si * HEAD_DIM + offs_d, k_out.to(Kappa_ptr.dtype.element_ty))
+    tl.store(Nu_ptr + si * HEAD_DIM + offs_d, v_out.to(Nu_ptr.dtype.element_ty))
+    tl.store(Mass_ptr + si, m_tot)
+    tl.store(Pos_ptr + si, p_out)
+    tl.store(Attn_ptr + si, a_out)
+    tl.store(Topic_ptr + si, t_out)
+
+    tl.store(Mass_ptr + sj, 0.0)
+    tl.store(Valid_ptr + sj, False)
 
 
 def compute_gist_frame_positions(
@@ -190,21 +530,105 @@ class SGFFieldLayer:
         self.total_tokens: int = 0
 
         # Tiny 1D/2D index & scratch constants for zero-alloc merge
+        block_c_pow2 = triton.next_power_of_2(max(c, 16))
+        max_pairs = max(c // 2, 1)
+        self._block_c_pow2: int = block_c_pow2
+        self._block_k_pow2: int = triton.next_power_of_2(max(k_topics, 16))
+        self._max_pairs: int = max_pairs
         self._slot_arange: Tensor = torch.arange(c, device=device).unsqueeze(0)
         self._head_arange: Tensor = torch.arange(h, device=device)
         self._step_rank_c: Tensor = torch.arange(c, device=device).unsqueeze(0)
         self._nn_cost_buf: Tensor = torch.empty((h, c), dtype=torch.float32, device=device)
         self._nn_idx_buf: Tensor = torch.empty((h, c), dtype=torch.int64, device=device)
         self._merged_j_buf: Tensor = torch.zeros((h, c), dtype=torch.int32, device=device)
-        self._best_leaf_buf: Tensor = torch.empty((h, c), dtype=torch.int64, device=device)
+        self._best_leaf_buf: Tensor = torch.empty(
+            (h, block_c_pow2), dtype=torch.int64, device=device
+        )
+        self._free_idx_buf: Tensor = torch.empty((h, b_max), dtype=torch.int32, device=device)
+        self._topic_sum_buf: Tensor = torch.zeros(
+            (h, k_topics, d), dtype=torch.float32, device=device
+        )
+        self._topic_cnt_buf: Tensor = torch.zeros((h, k_topics), dtype=torch.float32, device=device)
+        self._pair_i_buf: Tensor = torch.empty((h, max_pairs), dtype=torch.int32, device=device)
+        self._pair_j_buf: Tensor = torch.empty((h, max_pairs), dtype=torch.int32, device=device)
+        self._num_pairs_buf: Tensor = torch.zeros((h,), dtype=torch.int32, device=device)
 
-        warm_key = (d, dtype)
+        warm_key = (d, block_c_pow2, k_topics, dtype)
         if (
             device.type == "cuda"
             and d in (32, 64, 128, 256)
+            and block_c_pow2 <= 1024
             and warm_key not in _WARMED_MERGE_KERNELS
         ):
             _WARMED_MERGE_KERNELS.add(warm_key)
+            _sgf_find_free_and_zero_topics_kernel[(h,)](
+                self.valid_mask,
+                self._free_idx_buf,
+                self._topic_cnt_buf,
+                c,
+                b_max,
+                k_topics,
+                BLOCK_C=block_c_pow2,
+                BLOCK_K=self._block_k_pow2,
+                num_warps=4,
+            )
+            lut_w = self.sink_token_lut if self.sink_token_lut is not None else self.valid_mask
+            for warm_m in (0, 1):
+                # Warm both m%16==0 and m%16!=0 + unaligned slice pointer (m=0 writes nothing;
+                # m=1 gets reset immediately after warmup)
+                p_view = self.bridge_pos[1:] if (warm_m == 1 and b_max > 1) else self.bridge_pos
+                k_view = (
+                    self.bridge_k[:, 1:, :] if (warm_m == 1 and b_max > 1) else self.bridge_k
+                )
+                v_view = (
+                    self.bridge_v[:, 1:, :] if (warm_m == 1 and b_max > 1) else self.bridge_v
+                )
+                _sgf_token_topic_and_scatter_kernel[(b_max, h)](
+                    k_view,
+                    v_view,
+                    p_view,
+                    self.bridge_token_ids,
+                    lut_w,
+                    self.codebook,
+                    self._free_idx_buf,
+                    self._topic_sum_buf,
+                    self._topic_cnt_buf,
+                    self.kappa,
+                    self.nu,
+                    self.mass,
+                    self.pos,
+                    self.attn_ema,
+                    self.monopoly_steps,
+                    self.topic_id,
+                    self.valid_mask,
+                    k_view.stride(0),
+                    k_view.stride(1),
+                    k_view.stride(2),
+                    v_view.stride(0),
+                    v_view.stride(1),
+                    v_view.stride(2),
+                    p_view.stride(0),
+                    self.bridge_token_ids.stride(0),
+                    warm_m,
+                    c,
+                    b_max,
+                    k_topics,
+                    0,
+                    0,
+                    config.heuristics.cosine_eps,
+                    HEAD_DIM=d,
+                    num_warps=4,
+                )
+            _sgf_update_codebook_ema_kernel[(k_topics, h)](
+                self.codebook,
+                self.codebook_initialized,
+                self._topic_sum_buf,
+                self._topic_cnt_buf,
+                k_topics,
+                config.heuristics.topic_ema_rate,
+                HEAD_DIM=d,
+                num_warps=4,
+            )
             compute_merge_nearest_neighbors(
                 self.kappa,
                 self.mass,
@@ -215,6 +639,38 @@ class SGFFieldLayer:
                 out_cost=self._nn_cost_buf,
                 out_idx=self._nn_idx_buf,
             )
+            _sgf_select_disjoint_pairs_kernel[(h,)](
+                self.valid_mask,
+                self._nn_cost_buf,
+                self._nn_idx_buf,
+                self._merged_j_buf,
+                self._best_leaf_buf,
+                self._pair_i_buf,
+                self._pair_j_buf,
+                self._num_pairs_buf,
+                c,
+                config.n_wells,
+                max_pairs,
+                BLOCK_C=block_c_pow2,
+                num_warps=4,
+            )
+            _sgf_combine_pairs_kernel[(max_pairs, h)](
+                self.kappa,
+                self.nu,
+                self.mass,
+                self.pos,
+                self.attn_ema,
+                self.topic_id,
+                self.valid_mask,
+                self._pair_i_buf,
+                self._pair_j_buf,
+                self._num_pairs_buf,
+                c,
+                max_pairs,
+                config.heuristics.sharpness_mass_ratio,
+                HEAD_DIM=d,
+                num_warps=4,
+            )
             update_attn_and_monopoly(
                 self.mass,
                 self.attn_ema,
@@ -223,6 +679,14 @@ class SGFFieldLayer:
                 self._nn_cost_buf,
                 config.heuristics,
             )
+            self._topic_sum_buf.zero_()
+            self._topic_cnt_buf.zero_()
+            self.codebook.zero_()
+            self.codebook_initialized.fill_(False)
+            self.mass.zero_()
+            self.pos.zero_()
+            self.topic_id.zero_()
+            self.valid_mask.fill_(False)
 
     def resident_bytes(self) -> int:
         """Total bytes of all pre-allocated resident tensors in this layer."""
@@ -342,46 +806,123 @@ class SGFFieldLayer:
             )
 
         h_kv = self.num_kv_heads
+        c = self.config.well_capacity
+        b_max = self.config.bridge_size
+        k_topics = self.config.heuristics.num_topics
 
-        # 1. Sink filter
         if (
-            self.config.enable_sink_filter
-            and self.sink_token_lut is not None
-            and token_ids is not None
+            self.device.type == "cuda"
+            and self.head_dim in (32, 64, 128, 256)
+            and self._block_c_pow2 <= 1024
         ):
-            valid_tid = (token_ids >= 0) & (token_ids < self.sink_token_lut.shape[0])
-            safe_tid = token_ids.clamp(min=0, max=self.sink_token_lut.shape[0] - 1)
-            is_sink = valid_tid & self.sink_token_lut[safe_tid]
-            keep_1d = ~is_sink
+            use_sink = int(
+                self.config.enable_sink_filter
+                and self.sink_token_lut is not None
+                and token_ids is not None
+            )
+            tid_t = token_ids if token_ids is not None else self.bridge_token_ids
+            lut_t = self.sink_token_lut if self.sink_token_lut is not None else self.valid_mask
+            vocab_sz = int(self.sink_token_lut.shape[0]) if self.sink_token_lut is not None else 0
+
+            _sgf_find_free_and_zero_topics_kernel[(h_kv,)](
+                self.valid_mask,
+                self._free_idx_buf,
+                self._topic_cnt_buf,
+                c,
+                b_max,
+                k_topics,
+                BLOCK_C=self._block_c_pow2,
+                BLOCK_K=self._block_k_pow2,
+                num_warps=4,
+            )
+            _sgf_token_topic_and_scatter_kernel[(b_max, h_kv)](
+                k_pre,
+                v,
+                positions,
+                tid_t,
+                lut_t,
+                self.codebook,
+                self._free_idx_buf,
+                self._topic_sum_buf,
+                self._topic_cnt_buf,
+                self.kappa,
+                self.nu,
+                self.mass,
+                self.pos,
+                self.attn_ema,
+                self.monopoly_steps,
+                self.topic_id,
+                self.valid_mask,
+                k_pre.stride(0),
+                k_pre.stride(1),
+                k_pre.stride(2),
+                v.stride(0),
+                v.stride(1),
+                v.stride(2),
+                positions.stride(0),
+                tid_t.stride(0),
+                m,
+                c,
+                b_max,
+                k_topics,
+                vocab_sz,
+                use_sink,
+                self.config.heuristics.cosine_eps,
+                HEAD_DIM=self.head_dim,
+                num_warps=4,
+            )
+            _sgf_update_codebook_ema_kernel[(k_topics, h_kv)](
+                self.codebook,
+                self.codebook_initialized,
+                self._topic_sum_buf,
+                self._topic_cnt_buf,
+                k_topics,
+                self.config.heuristics.topic_ema_rate,
+                HEAD_DIM=self.head_dim,
+                num_warps=4,
+            )
         else:
-            keep_1d = torch.ones((m,), dtype=torch.bool, device=self.device)
+            # 1. Sink filter
+            if (
+                self.config.enable_sink_filter
+                and self.sink_token_lut is not None
+                and token_ids is not None
+            ):
+                valid_tid = (token_ids >= 0) & (token_ids < self.sink_token_lut.shape[0])
+                safe_tid = token_ids.clamp(min=0, max=self.sink_token_lut.shape[0] - 1)
+                is_sink = valid_tid & self.sink_token_lut[safe_tid]
+                keep_1d = ~is_sink
+            else:
+                keep_1d = torch.ones((m,), dtype=torch.bool, device=self.device)
 
-        keep_mask = keep_1d.unsqueeze(0).expand(h_kv, m)
+            keep_mask = keep_1d.unsqueeze(0).expand(h_kv, m)
 
-        # 2. Assign topics and update codebook
-        topics = self._assign_and_update_topics(k_pre, keep_mask)
+            # 2. Assign topics and update codebook
+            topics = self._assign_and_update_topics(k_pre, keep_mask)
 
-        # 3. Find m unoccupied slots per head without nonzero() sync
-        free_order = (
-            (~self.valid_mask).to(dtype=torch.int32).argsort(dim=-1, descending=True, stable=True)
-        )
-        dest_idx = free_order[:, :m]  # [H_kv, m]
-        dest_idx_vec = dest_idx.unsqueeze(-1).expand(-1, -1, self.head_dim)
+            # 3. Find m unoccupied slots per head without nonzero() sync
+            free_order = (
+                (~self.valid_mask)
+                .to(dtype=torch.int32)
+                .argsort(dim=-1, descending=True, stable=True)
+            )
+            dest_idx = free_order[:, :m]  # [H_kv, m]
+            dest_idx_vec = dest_idx.unsqueeze(-1).expand(-1, -1, self.head_dim)
 
-        pos_exp = positions.to(dtype=torch.float32).unsqueeze(0).expand(h_kv, m)
-        ones_m = torch.ones((h_kv, m), dtype=torch.float32, device=self.device)
-        zeros_f = torch.zeros((h_kv, m), dtype=torch.float32, device=self.device)
-        zeros_i = torch.zeros((h_kv, m), dtype=torch.int32, device=self.device)
+            pos_exp = positions.to(dtype=torch.float32).unsqueeze(0).expand(h_kv, m)
+            ones_m = torch.ones((h_kv, m), dtype=torch.float32, device=self.device)
+            zeros_f = torch.zeros((h_kv, m), dtype=torch.float32, device=self.device)
+            zeros_i = torch.zeros((h_kv, m), dtype=torch.int32, device=self.device)
 
-        # Scatter incoming tokens into free slots (only mark valid where keep_mask is True)
-        self.kappa.scatter_(dim=1, index=dest_idx_vec, src=k_pre.to(dtype=self.dtype))
-        self.nu.scatter_(dim=1, index=dest_idx_vec, src=v.to(dtype=self.dtype))
-        self.mass.scatter_(dim=1, index=dest_idx, src=torch.where(keep_mask, ones_m, zeros_f))
-        self.pos.scatter_(dim=1, index=dest_idx, src=pos_exp)
-        self.attn_ema.scatter_(dim=1, index=dest_idx, src=zeros_f)
-        self.monopoly_steps.scatter_(dim=1, index=dest_idx, src=zeros_i)
-        self.topic_id.scatter_(dim=1, index=dest_idx, src=topics)
-        self.valid_mask.scatter_(dim=1, index=dest_idx, src=keep_mask)
+            # Scatter incoming tokens into free slots (only mark valid where keep_mask is True)
+            self.kappa.scatter_(dim=1, index=dest_idx_vec, src=k_pre.to(dtype=self.dtype))
+            self.nu.scatter_(dim=1, index=dest_idx_vec, src=v.to(dtype=self.dtype))
+            self.mass.scatter_(dim=1, index=dest_idx, src=torch.where(keep_mask, ones_m, zeros_f))
+            self.pos.scatter_(dim=1, index=dest_idx, src=pos_exp)
+            self.attn_ema.scatter_(dim=1, index=dest_idx, src=zeros_f)
+            self.monopoly_steps.scatter_(dim=1, index=dest_idx, src=zeros_i)
+            self.topic_id.scatter_(dim=1, index=dest_idx, src=topics)
+            self.valid_mask.scatter_(dim=1, index=dest_idx, src=keep_mask)
 
         # 4. Merge back down to N_wells only when upper-bound active count exceeds N_wells
         self._max_active_wells += m
@@ -426,6 +967,56 @@ class SGFFieldLayer:
         step_rank = self._step_rank_c[:, :k_step]
 
         n_rounds = 1 if (cap >= 256 and max_merges_needed <= self.config.bridge_size) else 2
+        if (
+            self.device.type == "cuda"
+            and self.head_dim in (32, 64, 128, 256)
+            and self._block_c_pow2 <= 1024
+        ):
+            for _ in range(n_rounds):
+                compute_merge_nearest_neighbors(
+                    self.kappa,
+                    self.mass,
+                    self.attn_ema,
+                    self.topic_id,
+                    self.valid_mask,
+                    h_cfg,
+                    out_cost=self._nn_cost_buf,
+                    out_idx=self._nn_idx_buf,
+                )
+                _sgf_select_disjoint_pairs_kernel[(self.num_kv_heads,)](
+                    self.valid_mask,
+                    self._nn_cost_buf,
+                    self._nn_idx_buf,
+                    self._merged_j_buf,
+                    self._best_leaf_buf,
+                    self._pair_i_buf,
+                    self._pair_j_buf,
+                    self._num_pairs_buf,
+                    cap,
+                    n_wells,
+                    self._max_pairs,
+                    BLOCK_C=self._block_c_pow2,
+                    num_warps=4,
+                )
+                _sgf_combine_pairs_kernel[(self._max_pairs, self.num_kv_heads)](
+                    self.kappa,
+                    self.nu,
+                    self.mass,
+                    self.pos,
+                    self.attn_ema,
+                    self.topic_id,
+                    self.valid_mask,
+                    self._pair_i_buf,
+                    self._pair_j_buf,
+                    self._num_pairs_buf,
+                    cap,
+                    self._max_pairs,
+                    h_cfg.sharpness_mass_ratio,
+                    HEAD_DIM=self.head_dim,
+                    num_warps=4,
+                )
+            return
+
         for _ in range(n_rounds):
             nn_cost, nn_idx = compute_merge_nearest_neighbors(
                 self.kappa,
