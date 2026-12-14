@@ -121,3 +121,27 @@ def test_vllm_sgf_session_pool_and_forward() -> None:
     pool.release_request("req-a")
     pool.release_request("req-b")
     assert pool.total_resident_bytes() == 0
+
+    # Verify batched bounded decode (L > A + S) matches single-request decode
+    q_pre = torch.randn(300, 8, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    k_pre = torch.randn(300, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    v_pre = torch.randn(300, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    meta_pre = SimpleNamespace(req_ids=["b0", "b1", "s0", "s1"], query_lens=[150, 150, 0, 0])
+    impl.forward(None, q_pre, k_pre, v_pre, None, meta_pre)
+    impl.forward_single_request("s0", q_pre[:150], k_pre[:150], v_pre[:150])
+    impl.forward_single_request("s1", q_pre[150:], k_pre[150:], v_pre[150:])
+
+    for _ in range(10):
+        qd = torch.randn(2, 8, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+        kd = torch.randn(2, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+        vd = torch.randn(2, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+        out_batched = impl.forward(
+            None, qd, kd, vd, None, SimpleNamespace(req_ids=["b0", "b1"], query_lens=[1, 1])
+        )
+        out_s0 = impl.forward_single_request("s0", qd[0:1], kd[0:1], vd[0:1])
+        out_s1 = impl.forward_single_request("s1", qd[1:2], kd[1:2], vd[1:2])
+        assert torch.allclose(out_batched[0:1], out_s0, atol=1e-2)
+        assert torch.allclose(out_batched[1:2], out_s1, atol=1e-2)
+
+    for rid in ("b0", "b1", "s0", "s1"):
+        pool.release_request(rid)

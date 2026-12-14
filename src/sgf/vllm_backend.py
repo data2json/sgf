@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 from sgf.config import SGFConfig
@@ -38,6 +39,9 @@ except ImportError:
     _vllm_register_backend = None
     _VLLMAttentionBackend = object
     _VLLMAttentionImpl = object
+
+
+_LAST_META_CACHE: tuple[int, list[str], list[int], list[bool]] | None = None
 
 
 class SGFSessionPool:
@@ -66,9 +70,7 @@ class SGFSessionPool:
         emb = torch.cat((angles, angles), dim=-1)
         self.cos_lut: Tensor = torch.cos(emb).to(dtype=torch.float32)
         self.sin_lut: Tensor = torch.sin(emb).to(dtype=torch.float32)
-        self.pos_arange_lut: Tensor = torch.arange(
-            16384, device=self.device, dtype=torch.float32
-        )
+        self.pos_arange_lut: Tensor = torch.arange(16384, device=self.device, dtype=torch.float32)
         # Pre-allocated reusable read scratch buffers (zero torch.cat / torch.zeros per step)
         scratch_cap = (
             self.sgf_config.max_anchor_size
@@ -97,6 +99,8 @@ class SGFSessionPool:
         self.dec_bias_buf: Tensor = torch.full(
             (16, num_kv_heads, 1280), float("-inf"), dtype=torch.float32, device=self.device
         )
+        # Tracks (layer_idx, req_id, gist_version, rope_L) currently resident in dec_*_buf[row]
+        self.dec_slot_owner: list[tuple[int, str, int, int] | None] = [None] * 16
         self._layers: dict[tuple[int, str], SGFFieldLayer] = {}
         # Cached gist RoPE + bias keyed by (layer_idx, req_id) -> (version, cached_L, k_rot, b)
         self._gist_cache: dict[tuple[int, str], tuple[int, int, Tensor, Tensor]] = {}
@@ -142,6 +146,7 @@ class SGFSessionPool:
         if rdim == x.shape[-1]:
             return rotated
         return torch.cat((rotated, x[..., rdim:]), dim=-1)
+
     def apply_rope_inplace_int(self, buf: Tensor, start: int, length: int) -> None:
         """Apply forward RoPE in-place on `buf[..., :rotary_dim]` for `[start..start+length-1]`."""
         end = start + length
@@ -150,8 +155,8 @@ class SGFSessionPool:
             pos = torch.arange(start, end, device=self.device, dtype=torch.float32)
             buf.copy_(apply_rope_pos(buf, pos, self.inv_freq))
             return
-        cos = self.cos_lut[start:end].unsqueeze(0)
-        sin = self.sin_lut[start:end].unsqueeze(0)
+        cos = self.cos_lut[start:end]
+        sin = self.sin_lut[start:end]
         x_rot = buf[..., :rdim].float()
         buf[..., :rdim].copy_((x_rot * cos + _rotate_half(x_rot) * sin).to(dtype=buf.dtype))
 
@@ -162,8 +167,8 @@ class SGFSessionPool:
             pos = torch.arange(start, end, device=self.device, dtype=torch.float32)
             return apply_rope_pos(x, pos, self.inv_freq)
         rdim = self.rotary_dim
-        cos = self.cos_lut[start:end].unsqueeze(0)
-        sin = self.sin_lut[start:end].unsqueeze(0)
+        cos = self.cos_lut[start:end]
+        sin = self.sin_lut[start:end]
         x_rot = x[..., :rdim].float()
         rotated = (x_rot * cos + _rotate_half(x_rot) * sin).to(dtype=x.dtype)
         if rdim == x.shape[-1]:
@@ -177,8 +182,8 @@ class SGFSessionPool:
             pos = torch.arange(start, end, device=self.device, dtype=torch.float32)
             return invert_rope_pos(x, pos, self.inv_freq)
         rdim = self.rotary_dim
-        cos = self.cos_lut[start:end].unsqueeze(0)
-        sin = self.sin_lut[start:end].unsqueeze(0)
+        cos = self.cos_lut[start:end]
+        sin = self.sin_lut[start:end]
         x_rot = x[..., :rdim].float()
         unrotated = (x_rot * cos - _rotate_half(x_rot) * sin).to(dtype=x.dtype)
         if rdim == x.shape[-1]:
@@ -204,15 +209,22 @@ class SGFSessionPool:
         key = (layer_idx, req_id)
         self._layers.pop(key, None)
         self._gist_cache.pop(key, None)
+        for idx, owner in enumerate(self.dec_slot_owner):
+            if owner is not None and owner[0] == layer_idx and owner[1] == req_id:
+                self.dec_slot_owner[idx] = None
         if key in self.id_slot_map:
             self.id_slot_len[key] = 0
             self.id_bias_buf[self.id_slot_map[key]].fill_(float("-inf"))
+
     def release_request(self, req_id: str) -> None:
         """Free all `SGFFieldLayer` slots owned by a finished request."""
         to_del = [k for k in self._layers if k[1] == req_id]
         for k in to_del:
             del self._layers[k]
             self._gist_cache.pop(k, None)
+        for idx, owner in enumerate(self.dec_slot_owner):
+            if owner is not None and owner[1] == req_id:
+                self.dec_slot_owner[idx] = None
         id_del = [k for k in self.id_slot_map if k[1] == req_id]
         for k in id_del:
             del self.id_slot_map[k]
@@ -382,9 +394,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                                 layer.bridge_k[:, :b, :], b_start_old, b
                             )
                         )
-                        k_dst[:, tail_off + r : tail_off + r + b, :].copy_(
-                            layer.bridge_k[:, :b, :]
-                        )
+                        k_dst[:, tail_off + r : tail_off + r + b, :].copy_(layer.bridge_k[:, :b, :])
                     if w > 0:
                         w_start_old = max(0, layer.total_tokens - w)
                         layer.window_k[:, :w, :].copy_(
@@ -458,6 +468,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         layer: SGFFieldLayer,
         k_cur: Tensor,
         v_cur: Tensor,
+        k_is_pre_rope: bool = False,
     ) -> None:
         """Ingest `k_cur, v_cur` (`[H_kv, Q, D_h]`) into `window -> bridge -> gist`."""
         q_len = k_cur.shape[1]
@@ -499,7 +510,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             layer.total_tokens = q_len
             return
 
-        if layer.tail_is_post_rope:
+        if layer.tail_is_post_rope or k_is_pre_rope:
             k_store = k_cur
         else:
             q_start = min(layer.total_tokens + layer.recalled_len, self.pool.sgf_config.frame_span)
@@ -554,9 +565,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                     layer.window_v[:, head : head + shift, :].copy_(
                         v_cur[:, cursor : cursor + shift, :]
                     )
-                    layer.window_pos[head : head + shift].copy_(
-                        true_pos[cursor : cursor + shift]
-                    )
+                    layer.window_pos[head : head + shift].copy_(true_pos[cursor : cursor + shift])
                     layer.window_head = (head + shift) % w_max
                 else:
                     p1 = w_max - head
@@ -576,9 +585,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                     layer.bridge_pos[layer.bridge_len : layer.bridge_len + p1].copy_(
                         layer.window_pos[head:w_max]
                     )
-                    layer.bridge_pos[layer.bridge_len + p1 : b_end].copy_(
-                        layer.window_pos[:p2]
-                    )
+                    layer.bridge_pos[layer.bridge_len + p1 : b_end].copy_(layer.window_pos[:p2])
                     layer.window_k[:, head:w_max, :].copy_(k_store[:, cursor : cursor + p1, :])
                     layer.window_k[:, :p2, :].copy_(k_store[:, cursor + p1 : cursor + shift, :])
                     layer.window_v[:, head:w_max, :].copy_(v_cur[:, cursor : cursor + p1, :])
@@ -662,6 +669,19 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         k_cur = key.transpose(0, 1)  # [H_kv, Q, D_h]
         v_cur = value.transpose(0, 1)
 
+        if layer.total_tokens == 0 and layer.recalled_len == 0:
+            # Initial prefill on empty layer has zero gist/tail bias -> zero-copy cuDNN FlashAttn
+            out_b = F.scaled_dot_product_attention(
+                q_b,
+                k_cur.unsqueeze(0),
+                v_cur.unsqueeze(0),
+                is_causal=(q_len > 1),
+                scale=self.scale,
+                enable_gqa=True,
+            )
+            self._ingest_single_layer(layer, k_cur, v_cur)
+            return out_b[0].transpose(0, 1)
+
         k_all, v_all, slot_bias = self._assemble_kv_and_bias(req_id, layer, k_cur, v_cur)
         out_b = sgf_triton_attention(q_b, k_all, v_all, slot_bias, sm_scale=self.scale)
         self._ingest_single_layer(layer, k_cur, v_cur)
@@ -709,23 +729,32 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             req_ids: list[str] = attn_metadata.req_ids
             query_lens: list[int] = attn_metadata.query_lens
         elif hasattr(attn_metadata, "query_start_loc"):
-            # Standard vLLM V1 TritonAttentionMetadata: single-sync tolist()
-            loc_list: list[int] = attn_metadata.query_start_loc.tolist()
-            n_reqs = len(loc_list) - 1
-            query_lens = [loc_list[i + 1] - loc_list[i] for i in range(n_reqs)]
-            # Prefer stable physical block-0 ID so mixed-length continuous batching
-            # never aliases requests when batch indices shift.
-            bt = getattr(attn_metadata, "block_table", None)
-            if bt is not None and bt.ndim == 2 and bt.shape[0] >= n_reqs and bt.shape[1] >= 1:
-                blk0: list[int] = bt[:n_reqs, 0].tolist()
-                req_ids = [f"vllm_blk_{b0}" for b0 in blk0]
+            # Cache metadata GPU->CPU sync once per forward pass across all 6 global layers
+            global _LAST_META_CACHE
+            meta_id = id(attn_metadata)
+            if _LAST_META_CACHE is not None and _LAST_META_CACHE[0] == meta_id:
+                _, req_ids, query_lens, is_new_req = _LAST_META_CACHE
             else:
-                req_ids = [f"vllm_slot_{i}" for i in range(n_reqs)]
-            if hasattr(attn_metadata, "seq_lens") and attn_metadata.seq_lens is not None:
-                seq_lens_list: list[int] = attn_metadata.seq_lens.tolist()
-                for i, (rid, ql) in enumerate(zip(req_ids, query_lens, strict=True)):
-                    if i < len(seq_lens_list) and ql > 0 and seq_lens_list[i] == ql:
-                        self.pool.reset_slot(self.layer_idx, rid)
+                loc_list: list[int] = attn_metadata.query_start_loc.tolist()
+                n_reqs = len(loc_list) - 1
+                query_lens = [loc_list[i + 1] - loc_list[i] for i in range(n_reqs)]
+                bt = getattr(attn_metadata, "block_table", None)
+                if bt is not None and bt.ndim == 2 and bt.shape[0] >= n_reqs and bt.shape[1] >= 1:
+                    blk0: list[int] = bt[:n_reqs, 0].tolist()
+                    req_ids = [f"vllm_blk_{b0}" for b0 in blk0]
+                else:
+                    req_ids = [f"vllm_slot_{i}" for i in range(n_reqs)]
+                is_new_req = [False] * n_reqs
+                if hasattr(attn_metadata, "seq_lens") and attn_metadata.seq_lens is not None:
+                    seq_lens_list: list[int] = attn_metadata.seq_lens.tolist()
+                    for i, ql in enumerate(query_lens):
+                        if i < len(seq_lens_list) and ql > 0 and seq_lens_list[i] == ql:
+                            is_new_req[i] = True
+                _LAST_META_CACHE = (meta_id, req_ids, query_lens, is_new_req)
+
+            for rid, is_new in zip(req_ids, is_new_req, strict=True):
+                if is_new:
+                    self.pool.reset_slot(self.layer_idx, rid)
         else:
             req_ids = ["default"]
             query_lens = [int(query.shape[0])]
@@ -798,19 +827,113 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                     dtype=torch.float32,
                     device=self.pool.device,
                 )
+                self.pool.dec_slot_owner = [None] * new_b
 
             dec_k = self.pool.dec_k_buf[:bsz, :, :max_k, :]
             dec_v = self.pool.dec_v_buf[:bsz, :, :max_k, :]
             dec_b = self.pool.dec_bias_buf[:bsz, :, :max_k]
 
+            ly0 = layers[0]
+            s = cfg.frame_span
+            b0 = ly0.bridge_len
+            w0 = ly0.window_len
+            bounded0 = ly0.total_tokens > s
+            # Vectorized homogeneous bounded decode fast path (single tail RoPE + persistent gist)
+            if (
+                ly0.has_gist
+                and ly0.anchor_len == 0
+                and ly0.recalled_len == 0
+                and not ly0.tail_is_post_rope
+                and all(
+                    ly.has_gist
+                    and ly.anchor_len == 0
+                    and ly.recalled_len == 0
+                    and not ly.tail_is_post_rope
+                    and ly.bridge_len == b0
+                    and ly.window_len == w0
+                    and (ly.total_tokens > s) == bounded0
+                    and (bounded0 or ly.total_tokens == ly0.total_tokens)
+                    for ly in layers
+                )
+            ):
+                c = cfg.well_capacity
+                for i, ((rid, _), ly) in enumerate(zip(active_reqs, layers, strict=True)):
+                    owner = self.pool.dec_slot_owner[i]
+                    if (
+                        owner is not None
+                        and owner[0] == self.layer_idx
+                        and owner[1] == rid
+                        and owner[2] == ly.gist_version
+                    ):
+                        if not bounded0 or (ly.total_tokens - owner[3]) < 8:
+                            rope_l = owner[3]
+                        else:
+                            gist_pos = ly.get_gist_frame_positions()
+                            k_gist_rot = self.pool.apply_rope_bounded_float(ly.kappa, gist_pos)
+                            dec_k[i, :, :c, :].copy_(k_gist_rot)
+                            rope_l = ly.total_tokens
+                    else:
+                        gist_pos = ly.get_gist_frame_positions()
+                        k_gist_rot = self.pool.apply_rope_bounded_float(ly.kappa, gist_pos)
+                        b_gist = ly.get_gist_logit_bias()
+                        dec_k[i, :, :c, :].copy_(k_gist_rot)
+                        dec_b[i, :, :c].copy_(b_gist)
+                        dec_v[i, :, :c, :].copy_(ly.nu)
+                        rope_l = ly.total_tokens
+                    self.pool.dec_slot_owner[i] = (self.layer_idx, rid, ly.gist_version, rope_l)
+
+                    off = c
+                    if b0 > 0:
+                        dec_k[i, :, off : off + b0, :].copy_(ly.bridge_k[:, :b0, :])
+                        dec_v[i, :, off : off + b0, :].copy_(ly.bridge_v[:, :b0, :])
+                        off += b0
+                    if w0 > 0:
+                        head = ly.window_head
+                        if head == 0 or w0 < cfg.window_size:
+                            dec_k[i, :, off : off + w0, :].copy_(ly.window_k[:, :w0, :])
+                            dec_v[i, :, off : off + w0, :].copy_(ly.window_v[:, :w0, :])
+                        else:
+                            p1 = w0 - head
+                            dec_k[i, :, off : off + p1, :].copy_(ly.window_k[:, head:w0, :])
+                            dec_k[i, :, off + p1 : off + w0, :].copy_(ly.window_k[:, :head, :])
+                            dec_v[i, :, off : off + p1, :].copy_(ly.window_v[:, head:w0, :])
+                            dec_v[i, :, off + p1 : off + w0, :].copy_(ly.window_v[:, :head, :])
+
+                tail_len = b0 + w0
+                if tail_len > 0:
+                    t_start = (s - tail_len) if bounded0 else max(0, ly0.total_tokens - tail_len)
+                    self.pool.apply_rope_inplace_int(
+                        dec_k[:, :, c : c + tail_len, :], t_start, tail_len
+                    )
+                cur_col = c + tail_len
+                dec_k[:, :, cur_col, :].copy_(key[:bsz])
+                dec_v[:, :, cur_col, :].copy_(value[:bsz])
+                dec_b[:, :, c : cur_col + 1].zero_()
+
+                q_batch = query[:bsz].unsqueeze(2)  # [B, H_q, 1, D_h]
+                out_batch = sgf_triton_attention(q_batch, dec_k, dec_v, dec_b, sm_scale=self.scale)
+                out_buf[:bsz].copy_(out_batch[:, :, 0, :])
+
+                q_start0 = s if bounded0 else min(ly0.total_tokens, s)
+                k_pre_batch = self.pool.invert_rope_int_slice(
+                    key[:bsz].unsqueeze(2), q_start0, 1
+                )  # [B, H_kv, 1, D_h]
+                for i, ly in enumerate(layers):
+                    self._ingest_single_layer(
+                        ly,
+                        k_pre_batch[i],
+                        value[i].unsqueeze(1),
+                        k_is_pre_rope=True,
+                    )
+                return out_buf
+
             for i, ((rid, _), ly, k_len) in enumerate(
                 zip(active_reqs, layers, k_lens, strict=True)
             ):
+                self.pool.dec_slot_owner[i] = None
                 k_cur = key[i : i + 1].transpose(0, 1)  # [H_kv, 1, D_h]
                 v_cur = value[i : i + 1].transpose(0, 1)
-                self._fill_kv_and_bias_into(
-                    rid, ly, k_cur, v_cur, dec_k[i], dec_v[i], dec_b[i]
-                )
+                self._fill_kv_and_bias_into(rid, ly, k_cur, v_cur, dec_k[i], dec_v[i], dec_b[i])
                 if k_len < max_k:
                     dec_b[i, :, k_len:max_k].fill_(float("-inf"))
 
