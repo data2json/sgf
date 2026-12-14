@@ -214,7 +214,7 @@ def test_vllm_sgf_session_pool_and_forward() -> None:
     last_w_slot = (ly_a.window_head + ly_a.window_len - 1) % 32
     assert torch.allclose(ly_a.window_k[:, last_w_slot, :], k_pre_all[199], atol=1e-4)
 
-    # Default anchor_target=64 + bounded server LRU cap across 20 sequential requests
+    # Default anchor_target=64 + fail-closed capacity guard (no silent eviction) & desync guard
     pool_lru = SGFSessionPool(
         num_kv_heads=2,
         head_dim=head_dim,
@@ -225,6 +225,23 @@ def test_vllm_sgf_session_pool_and_forward() -> None:
         max_resident_requests=8,
     )
     assert pool_lru.anchor_target == 64
-    for r_i in range(20):
+    for r_i in range(8):
         pool_lru.get_or_create(0, f"seq-{r_i}")
     assert len(pool_lru._layers) == 8
+    with pytest.raises(RuntimeError, match="capacity exhausted"):
+        pool_lru.get_or_create(0, "seq-overflow")
+    pool_lru.reset_slot(0, "seq-0")
+    pool_lru.get_or_create(0, "seq-8")
+    assert len(pool_lru._layers) == 8
+
+    # Token-count mismatch (exp_past > 0 != cur_tok) must raise instead of silently resetting
+    q_d = torch.randn(1, 8, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    k_d = torch.randn(1, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    v_d = torch.randn(1, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    bad_meta = SimpleNamespace(
+        sgf_req_ids=["desync-req"],
+        sgf_query_lens=[1],
+        sgf_expected_past=[42],
+    )
+    with pytest.raises(RuntimeError, match="SGF state desync"):
+        impl.forward(None, q_d, k_d, v_d, None, bad_meta)

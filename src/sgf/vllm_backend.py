@@ -929,7 +929,12 @@ class SGFSessionPool:
             return ly.total_tokens
         return self.id_slot_len.get(key, 0)
 
-    def get_or_create(self, layer_idx: int, req_id: str) -> SGFFieldLayer:
+    def get_or_create(
+        self,
+        layer_idx: int,
+        req_id: str,
+        protected_req_ids: set[str] | None = None,
+    ) -> SGFFieldLayer:
         key = (layer_idx, req_id)
         layer = self._layers.get(key)
         if layer is not None:
@@ -940,10 +945,23 @@ class SGFSessionPool:
             layer = self._free_layers.pop()
             layer.reset()
         elif len(self._layers) >= self.max_resident_requests:
-            evicted_key, layer = self._layers.popitem(last=False)
-            self._gist_cache.pop(evicted_key, None)
+            evict_key: tuple[int, str] | None = None
+            if protected_req_ids is not None:
+                for cand_key in self._layers:
+                    if cand_key[1] not in protected_req_ids:
+                        evict_key = cand_key
+                        break
+            if evict_key is None:
+                raise RuntimeError(
+                    f"SGFSessionPool capacity exhausted ({self.max_resident_requests} active "
+                    f"slots) while allocating {(layer_idx, req_id)}. Increase "
+                    "SGF_VLLM_MAX_REQUESTS or release finished requests via "
+                    "release_request() / reset_slot()."
+                )
+            layer = self._layers.pop(evict_key)
+            self._gist_cache.pop(evict_key, None)
             for idx, owner in enumerate(self.dec_slot_owner):
-                if owner is not None and owner[0] == evicted_key[0] and owner[1] == evicted_key[1]:
+                if owner is not None and owner[0] == evict_key[0] and owner[1] == evict_key[1]:
                     self.dec_slot_owner[idx] = None
             layer.reset()
         else:
@@ -1035,7 +1053,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 )
                 if hf_tc is not None:
                     inv_freq = _build_default_inv_freq(hf_tc, dev)
-            except Exception:
+            except (ImportError, AttributeError, RuntimeError, AssertionError):
                 inv_freq = None
             if inv_freq is None:
                 rotary_dim = max(32, head_size // 4)
@@ -1534,7 +1552,9 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
     def _promote_id_slot_to_field(self, req_id: str) -> SGFFieldLayer:
         """Promote a request from the fast identity-regime slot buffer into `SGFFieldLayer`."""
         key = (self.layer_idx, req_id)
-        layer = self.pool.get_or_create(self.layer_idx, req_id)
+        layer = self.pool.get_or_create(
+            self.layer_idx, req_id, protected_req_ids=getattr(self, "_step_active_reqs", None)
+        )
         slot = self.pool.id_slot_map.pop(key, None)
         cur_len = self.pool.id_slot_len.pop(key, 0)
         if slot is not None and cur_len > 0:
@@ -1592,7 +1612,9 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 return out_b[0].transpose(0, 1)
             layer = self._promote_id_slot_to_field(req_id)
         else:
-            layer = self.pool.get_or_create(self.layer_idx, req_id)
+            layer = self.pool.get_or_create(
+                self.layer_idx, req_id, protected_req_ids=getattr(self, "_step_active_reqs", None)
+            )
         self.pool.flush_dirty_for_key(self.layer_idx, req_id)
 
         q_b = query.transpose(0, 1).unsqueeze(0)  # [1, H_q, Q, D_h]
@@ -2265,7 +2287,9 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
 
         for p_i, rid in enumerate(req_ids_p):
             self.pool.flush_dirty_for_key(self.layer_idx, rid)
-            ly = self.pool.get_or_create(self.layer_idx, rid)
+            ly = self.pool.get_or_create(
+                self.layer_idx, rid, protected_req_ids=getattr(self, "_step_active_reqs", None)
+            )
             h0 = p_i * h_kv
             h1 = h0 + h_kv
             if a_target > 0:
@@ -2368,8 +2392,8 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         **kwargs: Any,
     ) -> Tensor:
         """vLLM V1 `AttentionImpl.forward` entrypoint dispatching per request in the batch."""
-        if attn_metadata is None:
-            # vLLM dummy/warmup pass before metadata is attached
+        if attn_metadata is None or (isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0):
+            # vLLM dummy/warmup or profile_run pass before real KV cache is allocated
             if output is not None:
                 output.zero_()
                 return output
@@ -2387,8 +2411,16 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             for rid, ql, exp_past in zip(req_ids, query_lens, exp_past_list, strict=True):
                 if ql > 0 and exp_past is not None:
                     cur_tok = self.pool.current_tokens(self.layer_idx, rid)
-                    if exp_past == 0 or cur_tok != exp_past:
-                        self.pool.reset_slot(self.layer_idx, rid)
+                    if exp_past == 0:
+                        if cur_tok != 0:
+                            self.pool.reset_slot(self.layer_idx, rid)
+                    elif cur_tok != exp_past:
+                        raise RuntimeError(
+                            f"SGF state desync for {rid} on layer {self.layer_idx}: "
+                            f"expected {exp_past} past tokens, found {cur_tok}. "
+                            "Disable prefix caching (--no-enable-prefix-caching) or ensure "
+                            "finished requests are released cleanly."
+                        )
         elif hasattr(attn_metadata, "query_start_loc"):
             # Fallback if custom metadata builder wasn't invoked
             global _LAST_META_CACHE
@@ -2415,8 +2447,16 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             for rid, ql, exp_past in zip(req_ids, query_lens, exp_past_list, strict=True):
                 if ql > 0 and exp_past is not None:
                     cur_tok = self.pool.current_tokens(self.layer_idx, rid)
-                    if exp_past == 0 or cur_tok != exp_past:
-                        self.pool.reset_slot(self.layer_idx, rid)
+                    if exp_past == 0:
+                        if cur_tok != 0:
+                            self.pool.reset_slot(self.layer_idx, rid)
+                    elif cur_tok != exp_past:
+                        raise RuntimeError(
+                            f"SGF state desync for {rid} on layer {self.layer_idx}: "
+                            f"expected {exp_past} past tokens, found {cur_tok}. "
+                            "Disable prefix caching (--no-enable-prefix-caching) or ensure "
+                            "finished requests are released cleanly."
+                        )
         else:
             req_ids = ["default"]
             query_lens = [int(query.shape[0])]
@@ -2425,6 +2465,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
 
         # Fast batched Triton decode (including mixed chunked-prefill batches with leading Q==1)
         active_reqs = [(rid, ql) for rid, ql in zip(req_ids, query_lens, strict=True) if ql > 0]
+        self._step_active_reqs: set[str] = {rid for rid, _ in active_reqs}
         if len(active_reqs) > 1 and all(ql == 1 for _, ql in active_reqs):
             self._run_batched_decode(active_reqs, query, key, value, out_buf)
             return out_buf
@@ -2514,7 +2555,7 @@ class SGFAttentionBackend(_VLLMAttentionBackend):  # type: ignore[misc]
             vcfg = get_current_vllm_config()
             if vcfg is not None and getattr(vcfg, "model_config", None) is not None:
                 cls._cached_max_model_len = int(vcfg.model_config.max_model_len)
-        except Exception:
+        except (ImportError, AttributeError, RuntimeError, AssertionError):
             pass
         max_len = max(4096, cls._cached_max_model_len)
         # Scale dummy page bytes inversely with max_model_len (16..1024 B/tok vs 2048 B/tok default)
