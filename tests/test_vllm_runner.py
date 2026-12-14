@@ -171,3 +171,77 @@ def test_vllm_runner_fails_loudly_when_multiprocessing_or_partial_capture(
         clear_vllm_recalled_pool()
         _ACTIVE_SGF_IMPLS.clear()
         runner.close()
+
+
+def test_single_chunk_bulk_prefill_with_recalled_preserves_pre_rope_keys() -> None:
+    """Single-chunk bulk prefill (q_len > anchor + window) with recalled memory must store
+    exact pre-RoPE keys in anchor and window, not keys rotated by recalled_len.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    head_dim = 64
+    inv_freq = 1.0 / (10_000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+    inv_freq = inv_freq.to(device=device)
+
+    cfg = SGFConfig(
+        window_size=512,
+        bridge_size=64,
+        recalled_max=64,
+        n_wells=128,
+    )
+    pool = SGFSessionPool(
+        sgf_config=cfg,
+        num_kv_heads=2,
+        head_dim=head_dim,
+        inv_freq=inv_freq,
+        dtype=torch.float32,
+        device=device,
+        anchor_target=64,
+    )
+    impl = SGFAttentionImpl(
+        num_heads=4,
+        head_size=head_dim,
+        scale=head_dim**-0.5,
+        num_kv_heads=2,
+        layer_idx=0,
+        pool=pool,
+    )
+    _ACTIVE_SGF_IMPLS.clear()
+    _ACTIVE_SGF_IMPLS.append(impl)
+    try:
+        q_len = 640  # > anchor_target (64) + window_size (512) = 576 -> enters bulk prefill path
+        r_len = 16
+        torch.manual_seed(7)
+        q_post = torch.randn(q_len, 4, head_dim, device=device)
+        k_pre_true = torch.randn(2, q_len, head_dim, device=device)
+        k_post = k_pre_true.clone()
+        pool.apply_rope_inplace_int(k_post, 0, q_len)
+        k_post_qhd = k_post.transpose(0, 1).contiguous()
+        v = torch.randn(q_len, 2, head_dim, device=device)
+
+        rec_k = torch.randn(2, r_len, head_dim, device=device)
+        rec_v = torch.randn(2, r_len, head_dim, device=device)
+        set_vllm_recalled_pool([(rec_k, rec_v)], inject_at_token=1)
+
+        meta = SimpleNamespace(req_ids=["req_bulk"], query_lens=[q_len])
+        kv_dummy = torch.zeros(1, device=device)
+        out = impl.forward(None, q_post, k_post_qhd, v, kv_dummy, meta)
+
+        assert out.shape == (q_len, 4, head_dim)
+        assert torch.isfinite(out).all()
+        layer = impl.pool.get_or_create(0, "req_bulk")
+        assert layer.recalled_len == r_len
+        assert layer.total_tokens == q_len
+        assert torch.allclose(layer.anchor_k[:, :64, :], k_pre_true[:, :64, :], atol=1e-4)
+        assert torch.allclose(layer.window_k[:, :512, :], k_pre_true[:, 128:640, :], atol=1e-4)
+
+        # Follow-up decode step must also succeed cleanly
+        q_dec = torch.randn(1, 4, head_dim, device=device)
+        k_dec = torch.randn(1, 2, head_dim, device=device)
+        v_dec = torch.randn(1, 2, head_dim, device=device)
+        meta_dec = SimpleNamespace(req_ids=["req_bulk"], query_lens=[1])
+        out_dec = impl.forward(None, q_dec, k_dec, v_dec, kv_dummy, meta_dec)
+        assert out_dec.shape == (1, 4, head_dim)
+        assert torch.isfinite(out_dec).all()
+    finally:
+        clear_vllm_recalled_pool()
+        _ACTIVE_SGF_IMPLS.clear()

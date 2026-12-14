@@ -1429,15 +1429,19 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         a_target = self.pool.anchor_target
 
         # Bulk prefill fast path for empty layer with q_len > a_target + w_max:
-        # De-rotate once, pin [0 : a_target] anchor, absorb middle into gist, copy tail into window.
+        # De-rotate once from frame_q_start, pin [0 : a_target] anchor, absorb middle into gist,
+        # and copy tail into window.
         if layer.total_tokens == 0 and q_len > (a_target + w_max):
+            q_start = self._frame_q_start(layer)
             t_end = q_len
             true_pos = (
                 self.pool.pos_arange_lut[:t_end]
                 if t_end <= self.pool.pos_arange_lut.shape[0]
                 else torch.arange(0, t_end, device=self.pool.device, dtype=torch.float32)
             )
-            k_all_pre = self.pool.invert_rope_int_slice(k_cur, 0, q_len)
+            k_all_pre = (
+                k_cur if k_is_pre_rope else self.pool.invert_rope_int_slice(k_cur, q_start, q_len)
+            )
             if a_target > 0:
                 layer.anchor_k[:, :a_target, :].copy_(k_all_pre[:, :a_target, :])
                 layer.anchor_v[:, :a_target, :].copy_(v_cur[:, :a_target, :])
