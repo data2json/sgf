@@ -29,11 +29,15 @@ uv run python scripts/eval_chat_template.py --mode 21k --seed 42
 uv run python scripts/eval_chat_template.py --mode 128k --seed 42
 ```
 
-### vLLM V1 Backend Plugin (Resident Field Tier)
+### vLLM V1 Backend Plugin (`SGFAttentionBackend` + `SGFVLLMRunner`)
 
 `sgf` registers a vLLM V1 `CUSTOM` attention backend (`sgf.vllm_backend.SGFAttentionBackend`) via `[project.entry-points."vllm.general_plugins"]`:
 
-- **Scope boundary:** The Hugging Face `SGFRunner` + `SGFCache` stack implements the full two-tier system (**Resident Field** + **Surprisal-Gated SQLite/RAM Orbital Memory** + Stage 2 shared-weight KV rehydration). The vLLM V1 plugin implements the **Resident Field tier** (`anchor + gist + bridge + window`, `A = 64` default anchor via `SGF_VLLM_ANCHOR_SIZE`, fused pure-Triton `+ln(M_i)` attention, live 1-token GQA monopoly EMA/release, runner `req_idx` slot isolation with LRU buffer recycling, and `customize_spec` dummy-page shrinking for `128K+` flat-VRAM serving). Pass `--no-enable-prefix-caching` when sharing common prefixes across requests so vLLM does not skip prefill tokens before SGF ingests them.
+- **Resident Field tier (`vllm_backend.py`):** Pre-allocated `anchor + gist + recalled + bridge + window` (`A = 64` default anchor via `SGF_VLLM_ANCHOR_SIZE`), fused pure-Triton `+ln(M_i)` attention, live 1-token GQA monopoly EMA/release, runner `req_idx` slot isolation with fail-closed active-step protection, and `customize_spec` dummy-page shrinking for `128K+` flat-VRAM serving. Prefix caching is refused at startup — always pass `--no-enable-prefix-caching`.
+- **Two-Tier Orbital Recall (`SGFVLLMRunner` in `vllm_runner.py`):** Pairs `SGFAttentionBackend` with `OrbitalStore` + `OrbitalRecall.select_stage1()` + ephemeral shared-weight vLLM KV rehydration directly into `[recalled pool]` with zero prompt injection. Current constraints vs. the Hugging Face `SGFRunner`:
+  - Requires `VLLM_ENABLE_V1_MULTIPROCESSING=0` (in-process `EngineCore`; fails loudly otherwise).
+  - Serializes `ask_document()` to one active request at a time (`num_reqs == 1` during Stage 2 capture and `[recalled pool]` injection; fails loudly on concurrent batches).
+  - Uses structured-payload admission gating (`has_structured_payload`) rather than NLL surprisal gating, because vLLM `LLM.generate()` does not return full-body per-token prefill logits.
 
 ```bash
 vllm bench throughput \
@@ -43,6 +47,7 @@ vllm bench throughput \
   --gpu-memory-utilization 0.5 \
   --enforce-eager \
   --language-model-only \
+  --no-enable-prefix-caching \
   --attention-config '{"backend":"CUSTOM"}' \
   --input-len 128000 \
   --output-len 64 \
@@ -57,7 +62,8 @@ vllm bench throughput \
 - `src/sgf/field.py` — Pre-allocated `SGFFieldLayer`, disjoint NN + leaf-forest batch merge, `torch.cummax` frame mapper
 - `src/sgf/triton_attn.py` — Fused pure-Triton FlashAttention kernel with compact `[B, H_kv, K]` `+ln(M_i)` slot bias
 - `src/sgf/cache.py` — `SGFCache` (`transformers.DynamicCache` subclass) wired to `sgf_triton_attention` on CUDA + live monopoly probe
-- `src/sgf/vllm_backend.py` — vLLM V1 `CUSTOM` `AttentionBackend` (Resident Field tier, `128K+` flat-VRAM `customize_spec`)
+- `src/sgf/vllm_backend.py` — vLLM V1 `CUSTOM` `AttentionBackend` (Resident Field tier + Stage 2 KV capture/injection, `128K+` flat-VRAM `customize_spec`)
+- `src/sgf/vllm_runner.py` — `SGFVLLMRunner` (serialized Two-Tier vLLM orchestrator with structured-payload Orbital Memory & KV rehydration)
 - `src/sgf/orbital_store.py` — Statement splitter, superseding chains, RAM index/LRU + SQLite WAL
 - `src/sgf/orbital_recall.py` — Stage 1 IDF + 5-hop closure & Stage 2 shared-weight KV rehydration
 - `src/sgf/runner.py` — Continuous cross-chunk surprisal, long-doc chunking, and turn loop

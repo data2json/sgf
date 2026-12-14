@@ -1,19 +1,24 @@
-"""Full Two-Tier SGF Runner for vLLM V1 (Resident Field + Orbital Memory KV Rehydration).
+"""Two-Tier SGF Runner for vLLM V1 (Resident Field + Orbital Memory KV Rehydration).
 
-Brings the vLLM backend to full parity with the Hugging Face `SGFRunner`:
+Architecture & Current Constraints:
 - Tier 1 (Resident Field): Pre-allocated `SGFFieldLayer`s (`anchor + gist + recalled + bridge
   + window`) inside `SGFAttentionBackend` (`CUSTOM`).
 - Tier 2 (Orbital Memory): `OrbitalStore` (statement segmentation, structured-payload gating,
   `(entity, attribute)` superseding chains, 4 MB RAM inverted index + SQLite WAL paging) +
   `OrbitalRecall.select_stage1()` (IDF + 5-hop entity/superseding closure) + Stage 2
   shared-weight vLLM KV rehydration directly into `[recalled pool]` with zero prompt injection.
-
-Note: Run with `VLLM_ENABLE_V1_MULTIPROCESSING=0` so `SGFVLLMRunner` shares the process with
-`EngineCore` and can capture/inject pre-RoPE KV tensors directly without IPC serialization.
+- **No NLL surprisal gating on vLLM:** Because vLLM's `LLM.generate()` does not expose full
+  per-token prefill logits for the document body, `_index_body_statements()` relies on
+  `OrbitalStore`'s structured-payload gate (`has_structured_payload`) rather than NLL surprisal.
+- **Single-request serialization & in-process EngineCore:** Run with
+  `VLLM_ENABLE_V1_MULTIPROCESSING=0` so `SGFVLLMRunner` shares the process with `EngineCore`.
+  `ask_document()` acquires a process-wide lock because Stage 2 capture and `[recalled pool]`
+  injection are isolated single-request operations (`num_reqs == 1`).
 """
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +36,8 @@ from sgf.vllm_backend import (
     get_active_sgf_impls,
     set_vllm_recalled_pool,
 )
+
+_RUNNER_LOCK = threading.Lock()
 
 
 class SGFVLLMRunner:
@@ -59,21 +66,24 @@ class SGFVLLMRunner:
         self.store.close()
 
     def _index_body_statements(self, body_text: str, base_token_pos: int) -> int:
-        """Segment `body_text` into statements and admit structured spans into OrbitalStore."""
+        """Segment `body_text` into statements and admit structured spans into OrbitalStore.
+
+        Note: vLLM `LLM.generate()` does not return per-token prefill logits for the full body,
+        so this path uses `OrbitalStore`'s structured-payload gate (`has_structured_payload`)
+        rather than NLL surprisal gating.
+        """
         body_ids = self.tokenizer.encode(body_text, add_special_tokens=False)
         n_tok = len(body_ids)
         if n_tok == 0:
             return base_token_pos
-        # Set mean_nll >= surprisal_mean_nats and < surprisal_max_nats so OrbitalStore's
-        # structured-payload gate admits high-signal facts/passkeys/entities while dropping filler
-        gate_nll = torch.full(
+        structured_payload_nll = torch.full(
             (n_tok,),
             self.config.heuristics.surprisal_mean_nats + 0.25,
             dtype=torch.float32,
         )
         self.store.ingest_text(
             text=body_text,
-            token_surprisals=gate_nll,
+            token_surprisals=structured_payload_nll,
             true_pos_start=base_token_pos,
             turn_id=self._turn_id,
             tokenizer=self.tokenizer,
@@ -93,7 +103,13 @@ class SGFVLLMRunner:
     ) -> tuple[list[tuple[Tensor, Tensor]], list[OrbitalRecord]]:
         """Stage 2: Rehydrate candidate records via shared-weight vLLM ephemeral scratch prefill."""
         impls = get_active_sgf_impls()
-        if not impls or not candidates:
+        if not impls:
+            raise RuntimeError(
+                "No active SGFAttentionImpl layers found in this process. "
+                "SGFVLLMRunner requires VLLM_ENABLE_V1_MULTIPROCESSING=0 and "
+                "attention_config={'backend': 'CUSTOM'}."
+            )
+        if not candidates:
             return [], []
 
         from vllm import SamplingParams
@@ -149,10 +165,14 @@ class SGFVLLMRunner:
             finally:
                 captured = end_rehydration_capture()
 
-            if len(captured) == n_layers:
-                for l_idx, (k_pre, v_t) in enumerate(captured):
-                    per_layer_k[l_idx].append(k_pre)
-                    per_layer_v[l_idx].append(v_t)
+            if len(captured) != n_layers:
+                raise RuntimeError(
+                    f"Incomplete Stage 2 KV capture for record {rec.record_id}: "
+                    f"expected {n_layers} global layers, got {len(captured)}."
+                )
+            for l_idx, (k_pre, v_t) in enumerate(captured):
+                per_layer_k[l_idx].append(k_pre)
+                per_layer_v[l_idx].append(v_t)
 
         packed: list[tuple[Tensor, Tensor]] = []
         for l_idx in range(n_layers):
@@ -171,67 +191,81 @@ class SGFVLLMRunner:
         sampling_params: Any = None,
         enable_thinking: bool = False,
     ) -> TurnResult:
-        """Run full Two-Tier SGF long-document QA through vLLM with zero prompt injection."""
+        """Run Two-Tier SGF long-document QA through vLLM with zero prompt injection.
+
+        Serialized via `_RUNNER_LOCK` because Stage 2 capture and `[recalled pool]` injection
+        operate on an isolated single-request batch (`num_reqs == 1`).
+        """
         from vllm import SamplingParams
 
-        clear_vllm_recalled_pool()
-        self._turn_id += 1
+        with _RUNNER_LOCK:
+            if self.config.enable_orbital and not get_active_sgf_impls():
+                raise RuntimeError(
+                    "No active SGFAttentionImpl layers found in this process. "
+                    "SGFVLLMRunner requires VLLM_ENABLE_V1_MULTIPROCESSING=0 and "
+                    "attention_config={'backend': 'CUSTOM'}."
+                )
 
-        if question is None:
-            body_text, q_text = split_document_body_and_question_tail(document_text)
-        else:
-            body_text, q_text = document_text, question
+            clear_vllm_recalled_pool()
+            self._turn_id += 1
 
-        # Build the unmodified chat prompt (recalled memories NEVER touch this prompt text)
-        msgs = []
-        if self.system_prompt:
-            msgs.append({"role": "system", "content": self.system_prompt})
-        user_content = f"{body_text}\n\n{q_text}" if q_text else body_text
-        msgs.append({"role": "user", "content": user_content})
-        prompt_text = self.tokenizer.apply_chat_template(
-            msgs,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=enable_thinking,
-        )
-        prompt_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False)
-        total_prompt_tokens = len(prompt_ids)
+            if question is None:
+                body_text, q_text = split_document_body_and_question_tail(document_text)
+            else:
+                body_text, q_text = document_text, question
 
-        recalled_records: list[OrbitalRecord] = []
-        if self.config.enable_orbital and q_text:
-            # 1. Index document body into OrbitalStore
-            self._index_body_statements(body_text, base_token_pos=len(self.anchor_ids))
-
-            # 2. Stage 1 lexical IDF + 5-hop entity/superseding selection (skipping live window)
-            live_window_floor = max(0, total_prompt_tokens - self.config.window_size)
-            stage1 = self.recall.select_stage1(
-                query_text=q_text,
-                store=self.store,
-                live_window_floor=live_window_floor,
+            # Build the unmodified chat prompt (recalled memories NEVER touch this prompt text)
+            msgs = []
+            if self.system_prompt:
+                msgs.append({"role": "system", "content": self.system_prompt})
+            user_content = f"{body_text}\n\n{q_text}" if q_text else body_text
+            msgs.append({"role": "user", "content": user_content})
+            prompt_text = self.tokenizer.apply_chat_template(
+                msgs,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=enable_thinking,
             )
+            prompt_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False)
+            total_prompt_tokens = len(prompt_ids)
 
-            # 3. Stage 2 shared-weight vLLM KV rehydration directly into [recalled pool]
-            if stage1:
-                packed_kv, recalled_records = self._rehydrate_candidates_vllm(stage1)
-                if packed_kv:
-                    # Inject on the final chunk containing the question + all decode steps
-                    q_len_est = len(self.tokenizer.encode(q_text, add_special_tokens=False))
-                    inject_at = max(1, total_prompt_tokens - q_len_est - 16)
-                    set_vllm_recalled_pool(packed_kv, inject_at_token=inject_at)
+            recalled_records: list[OrbitalRecord] = []
+            try:
+                if self.config.enable_orbital and q_text:
+                    # 1. Index document body into OrbitalStore (structured-payload gate)
+                    self._index_body_statements(body_text, base_token_pos=len(self.anchor_ids))
 
-        sp = sampling_params or SamplingParams(temperature=0.0, max_tokens=32)
-        outs = self.llm.generate([{"prompt_token_ids": prompt_ids}], sp, use_tqdm=False)
-        answer = outs[0].outputs[0].text.strip()
+                    # 2. Stage 1 lexical IDF + 5-hop entity/superseding selection
+                    live_window_floor = max(0, total_prompt_tokens - self.config.window_size)
+                    stage1 = self.recall.select_stage1(
+                        query_text=q_text,
+                        store=self.store,
+                        live_window_floor=live_window_floor,
+                    )
 
-        impls = get_active_sgf_impls()
-        resident_bytes = sum(imp.pool.total_resident_bytes() for imp in impls)
-        clear_vllm_recalled_pool()
-        self.store.page_lru_to_disk()
+                    # 3. Stage 2 shared-weight vLLM KV rehydration into [recalled pool]
+                    if stage1:
+                        packed_kv, recalled_records = self._rehydrate_candidates_vllm(stage1)
+                        if packed_kv:
+                            # Inject on the final chunk containing the question + decode steps
+                            q_len_est = len(self.tokenizer.encode(q_text, add_special_tokens=False))
+                            inject_at = max(1, total_prompt_tokens - q_len_est - 16)
+                            set_vllm_recalled_pool(packed_kv, inject_at_token=inject_at)
 
-        return TurnResult(
-            answer=answer,
-            recalled_records=recalled_records,
-            total_tokens=total_prompt_tokens + len(outs[0].outputs[0].token_ids),
-            resident_vram_mb=resident_bytes / (1024**2),
-            sqlite_size_bytes=self.store.sqlite_size_bytes(),
-        )
+                sp = sampling_params or SamplingParams(temperature=0.0, max_tokens=32)
+                outs = self.llm.generate([{"prompt_token_ids": prompt_ids}], sp, use_tqdm=False)
+                answer = outs[0].outputs[0].text.strip()
+
+                impls = get_active_sgf_impls()
+                resident_bytes = sum(imp.pool.total_resident_bytes() for imp in impls)
+                self.store.page_lru_to_disk()
+            finally:
+                clear_vllm_recalled_pool()
+
+            return TurnResult(
+                answer=answer,
+                recalled_records=recalled_records,
+                total_tokens=total_prompt_tokens + len(outs[0].outputs[0].token_ids),
+                resident_vram_mb=resident_bytes / (1024**2),
+                sqlite_size_bytes=self.store.sqlite_size_bytes(),
+            )

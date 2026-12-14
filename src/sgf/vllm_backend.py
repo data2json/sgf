@@ -1607,7 +1607,11 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         key_id = (self.layer_idx, req_id)
         q_len = query.shape[0]
         # Fast contiguous identity-regime path while L <= S and anchor_target == 0
-        if self.pool.anchor_target == 0 and key_id not in self.pool._layers:
+        if (
+            self.pool.anchor_target == 0
+            and self._pending_recalled is None
+            and key_id not in self.pool._layers
+        ):
             cur_len = self.pool.id_slot_len.get(key_id, 0)
             slot = (
                 self.pool.get_id_slot(self.layer_idx, req_id)
@@ -1641,7 +1645,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         # Inject pending Stage 2 Orbital Recall KV blocks into [recalled pool] when ready
         if self._pending_recalled is not None:
             rec_k, rec_v, inject_at = self._pending_recalled
-            if layer.total_tokens + q_len >= inject_at and layer.total_tokens > 0:
+            if layer.total_tokens + q_len >= inject_at:
                 r_cur = min(int(rec_k.shape[1]), self.pool.sgf_config.recalled_max)
                 layer.recalled_k[:, :r_cur, :].copy_(
                     rec_k[:, :r_cur, :].to(device=self.pool.device, dtype=self.pool.dtype)
@@ -2436,6 +2440,18 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
 
         # Stage 2 Orbital Recall ephemeral scratch prefill: zero mutation of live SGFFieldLayers
         if _REHYDRATE_CAPTURE_SPAN is not None:
+            n_cap_reqs = 1
+            if hasattr(attn_metadata, "query_lens"):
+                n_cap_reqs = sum(1 for ql in attn_metadata.query_lens if ql > 0)
+            elif hasattr(attn_metadata, "sgf_query_lens"):
+                n_cap_reqs = sum(1 for ql in attn_metadata.sgf_query_lens if ql > 0)
+            elif hasattr(attn_metadata, "query_start_loc"):
+                n_cap_reqs = max(1, int(attn_metadata.query_start_loc.shape[0]) - 1)
+            if n_cap_reqs > 1:
+                raise RuntimeError(
+                    f"SGF Stage 2 rehydration capture requires an isolated single-request batch "
+                    f"(got {n_cap_reqs} active requests)."
+                )
             span_start, span_end = _REHYDRATE_CAPTURE_SPAN
             q_len_r = int(query.shape[0])
             q_b = query.transpose(0, 1).unsqueeze(0)
@@ -2530,6 +2546,12 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
 
         # Fast batched Triton decode (including mixed chunked-prefill batches with leading Q==1)
         active_reqs = [(rid, ql) for rid, ql in zip(req_ids, query_lens, strict=True) if ql > 0]
+        if self._pending_recalled is not None and len(active_reqs) > 1:
+            raise RuntimeError(
+                f"SGF _pending_recalled orbital injection requires num_reqs == 1 "
+                f"(got {len(active_reqs)} concurrent requests); serialize requests via "
+                "SGFVLLMRunner or clear_vllm_recalled_pool()."
+            )
         self._step_active_reqs: set[str] = {rid for rid, _ in active_reqs}
         if len(active_reqs) > 1 and all(ql == 1 for _, ql in active_reqs):
             self._run_batched_decode(active_reqs, query, key, value, out_buf)
