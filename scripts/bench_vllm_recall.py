@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,7 +35,8 @@ def _make_doc(total_lines: int, needle_line: int, needle_text: str) -> str:
 def _git_rev() -> str:
     try:
         return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"warning: could not resolve git revision: {exc}", file=sys.stderr)
         return "unknown"
 
 

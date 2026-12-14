@@ -39,7 +39,7 @@ uv run python scripts/eval_chat_template.py --mode 128k --seed 42
   - Serializes `ask_document()` to one active request at a time (`num_reqs == 1` during Stage 2 capture and `[recalled pool]` injection; fails loudly on concurrent batches).
   - Uses structured-payload admission gating (`has_structured_payload`) rather than NLL surprisal gating, because vLLM `LLM.generate()` does not return full-body per-token prefill logits.
 - **Verified recall & speed (`benchmarks/vllm_recall_log.md`):** Reproduced via `VLLM_ENABLE_V1_MULTIPROCESSING=0 .venv-vllm/bin/python scripts/bench_vllm_recall.py` (`32K` mid-document needle misses with orbital OFF and passes at `14,459 tok/s` with orbital ON; `128K` mid-document needle at `pos ~64K` passes at `14,321 tok/s` in `8.97 s`).
-- **Multi-stream concurrency (`benchmarks/vllm_concurrency_log.md`):** Reproduced via `VLLM_ENABLE_V1_MULTIPROCESSING=0 .venv-vllm/bin/python scripts/bench_vllm_concurrency.py` (`1 / 2 / 4 / 8 / 16 / 32` concurrent `~4K`-token streams: `100%` unique per-stream recall up to `32/32`, `32,847 tok/s` peak, flat `1,064.2 MB` SGF VRAM, `+11.8 MB` Host RAM RSS).
+- **Multi-stream concurrency (`benchmarks/vllm_concurrency_log.md`):** Reproduced via `VLLM_ENABLE_V1_MULTIPROCESSING=0 .venv-vllm/bin/python scripts/bench_vllm_concurrency.py` (`1 / 2 / 4 / 8 / 16 / 32` concurrent `~4K`-prompt / `12`-output streams, Resident Field tier only, no orbital recall): `32/32` anchor-pinned stream isolation (line-0 passkeys, verifying zero cross-stream bleed), `32,847 tok/s` prefill-dominated peak, `1,064.2 MB` pre-allocated 64-slot SGF pool (`64 × 16.63 MB`, populated during startup warmup), and `+11.8 MB` Host RAM RSS (no `OrbitalStore`).
 
 ```bash
 vllm bench throughput \

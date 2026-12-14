@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,15 +33,16 @@ def _host_rss_mb() -> float:
         for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
             if line.startswith("VmRSS:"):
                 return int(line.split()[1]) / 1024.0
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"warning: could not read /proc/self/status VmRSS: {exc}", file=sys.stderr)
     return 0.0
 
 
 def _git_rev() -> str:
     try:
         return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"warning: could not resolve git revision: {exc}", file=sys.stderr)
         return "unknown"
 
 
