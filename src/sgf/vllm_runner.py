@@ -65,16 +65,21 @@ class SGFVLLMRunner:
         clear_vllm_recalled_pool()
         self.store.close()
 
-    def _index_body_statements(self, body_text: str, base_token_pos: int) -> int:
+    def _index_body_statements(
+        self, body_text: str, base_token_pos: int, approx_n_tokens: int | None = None
+    ) -> int:
         """Segment `body_text` into statements and admit structured spans into OrbitalStore.
 
         Note: vLLM `LLM.generate()` does not return per-token prefill logits for the full body,
         so this path uses `OrbitalStore`'s structured-payload gate (`has_structured_payload`)
         rather than NLL surprisal gating.
         """
-        body_ids = self.tokenizer.encode(body_text, add_special_tokens=False)
-        n_tok = len(body_ids)
-        if n_tok == 0:
+        n_tok = (
+            approx_n_tokens
+            if approx_n_tokens is not None
+            else len(self.tokenizer.encode(body_text, add_special_tokens=False))
+        )
+        if n_tok <= 0:
             return base_token_pos
         structured_payload_nll = torch.full(
             (n_tok,),
@@ -242,7 +247,11 @@ class SGFVLLMRunner:
             try:
                 if self.config.enable_orbital and q_text:
                     # 1. Index document body into OrbitalStore (structured-payload gate)
-                    self._index_body_statements(body_text, base_token_pos=len(self.anchor_ids))
+                    self._index_body_statements(
+                        body_text,
+                        base_token_pos=len(self.anchor_ids),
+                        approx_n_tokens=max(1, total_prompt_tokens - len(self.anchor_ids)),
+                    )
 
                     # 2. Stage 1 lexical IDF + 5-hop entity/superseding selection
                     live_window_floor = max(0, total_prompt_tokens - self.config.window_size)

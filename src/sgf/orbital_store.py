@@ -173,8 +173,13 @@ def segment_statements(
     spans: list[tuple[str, int, int]] = []
     tok_cursor = 0
 
-    for part in raw_parts:
-        ids = tokenizer.encode(part, add_special_tokens=False)
+    if callable(tokenizer):
+        batch_out = tokenizer(raw_parts, add_special_tokens=False)
+        all_ids: list[list[int]] = batch_out["input_ids"]
+    else:
+        all_ids = [tokenizer.encode(part, add_special_tokens=False) for part in raw_parts]
+
+    for part, ids in zip(raw_parts, all_ids, strict=True):
         n_ids = len(ids)
         if n_ids == 0:
             continue
