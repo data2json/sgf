@@ -1,0 +1,123 @@
+"""Numerical accuracy tests for the pure-Triton SGF +ln(M_i) attention kernel."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from sgf.triton_attn import sgf_triton_attention
+
+
+def _reference_sgf_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    slot_bias: torch.Tensor,
+) -> torch.Tensor:
+    bsz, h_q, q_len, head_dim = q.shape
+    _, h_kv, k_len, _ = k.shape
+    groups = h_q // h_kv
+    k_exp = k.repeat_interleave(groups, dim=1).float()
+    v_exp = v.repeat_interleave(groups, dim=1).float()
+    bias_exp = slot_bias.repeat_interleave(groups, dim=1).float().unsqueeze(2)  # [B, H_q, 1, K]
+
+    scores = torch.matmul(q.float(), k_exp.transpose(-1, -2)) / math.sqrt(head_dim)
+    scores = scores + bias_exp
+
+    if q_len > 1:
+        causal = torch.triu(
+            torch.full((q_len, q_len), float("-inf"), device=q.device, dtype=torch.float32),
+            diagonal=1,
+        )
+        scores[:, :, :, k_len - q_len :] += causal.unsqueeze(0).unsqueeze(0)
+
+    probs = F.softmax(scores, dim=-1)
+    return torch.matmul(probs, v_exp).to(dtype=q.dtype)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel")
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("q_len", [1, 64])
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 1e-3), (torch.bfloat16, 1e-2)])
+def test_sgf_triton_attention_matches_reference(
+    head_dim: int,
+    q_len: int,
+    dtype: torch.dtype,
+    tol: float,
+) -> None:
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    bsz, h_q, h_kv = 1, 8, 2
+    past_len = 512
+    k_len = past_len + q_len
+
+    q = (torch.randn(bsz, h_q, q_len, head_dim, device=device) * 0.25).to(dtype=dtype)
+    k = (torch.randn(bsz, h_kv, k_len, head_dim, device=device) * 0.25).to(dtype=dtype)
+    v = (torch.randn(bsz, h_kv, k_len, head_dim, device=device) * 0.25).to(dtype=dtype)
+
+    # Mix of 0.0 (exact), +ln(M_i) (valid gist), and -inf (empty gist)
+    slot_bias = torch.zeros((bsz, h_kv, k_len), device=device, dtype=torch.float32)
+    slot_bias[:, :, 16:200] = torch.log(
+        torch.randint(1, 50, (bsz, h_kv, 184), device=device).float()
+    )
+    slot_bias[:, :, 200:260] = float("-inf")
+
+    ref = _reference_sgf_attention(q, k, v, slot_bias)
+    out = sgf_triton_attention(q, k, v, slot_bias)
+
+    assert out.shape == ref.shape
+    assert out.dtype == dtype
+    max_err = (out.float() - ref.float()).abs().max().item()
+    assert max_err < tol, f"Triton SGF attn max err {max_err} >= {tol}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for vLLM SGF backend")
+def test_vllm_sgf_session_pool_and_forward() -> None:
+    """Verify multi-request SGFSessionPool + SGFAttentionImpl.forward on CUDA."""
+    from types import SimpleNamespace
+
+    from sgf.config import SGFConfig
+    from sgf.vllm_backend import SGFAttentionBackend, SGFAttentionImpl, SGFSessionPool
+
+    device = torch.device("cuda")
+    head_dim = 256
+    rotary_dim = 64
+    inv_freq = (
+        1.0 / (1_000_000.0 ** (torch.arange(0, rotary_dim, 2, dtype=torch.float64) / rotary_dim))
+    ).to(dtype=torch.float32, device=device)
+
+    pool = SGFSessionPool(
+        num_kv_heads=2,
+        head_dim=head_dim,
+        inv_freq=inv_freq,
+        sgf_config=SGFConfig(n_wells=64, bridge_size=16, window_size=32, recalled_max=16),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    impl = SGFAttentionImpl(
+        num_heads=8,
+        head_size=head_dim,
+        scale=1.0 / math.sqrt(head_dim),
+        num_kv_heads=2,
+        pool=pool,
+        layer_idx=3,
+    )
+    assert SGFAttentionBackend.get_name() == "CUSTOM"
+    assert 256 in SGFAttentionBackend.get_supported_head_sizes()
+
+    # Batched forward across 2 concurrent requests (prefill Q=16 + decode Q=1)
+    q = torch.randn(17, 8, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    k = torch.randn(17, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    v = torch.randn(17, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    meta = SimpleNamespace(req_ids=["req-a", "req-b"], query_lens=[16, 1])
+
+    out = impl.forward(None, q, k, v, None, meta)
+    assert out.shape == (17, 8, head_dim)
+    assert torch.isfinite(out).all()
+
+    pool.release_request("req-a")
+    pool.release_request("req-b")
+    assert pool.total_resident_bytes() == 0

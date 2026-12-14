@@ -16,6 +16,9 @@ dependencies = [
     "flash-linear-attention>=0.6.1",
 ]
 
+[project.entry-points."vllm.general_plugins"]
+sgf_triton = "sgf.vllm_backend:register_sgf_vllm_backend"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
