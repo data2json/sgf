@@ -1,7 +1,7 @@
 # vLLM SGF Throughput Log (`8 × 2,048 / 64`, Post-Hardening)
 
-- **Timestamp:** 2026-12-14 20:07 UTC
-- **Git commit:** `HEAD` (zero-alloc pinned `dec_meta_cpu` + `id(ly)` monopoly cache)
+- **Timestamp:** 2026-12-14 20:14 UTC
+- **Git commit:** `HEAD` (fused `shift_qk_deltas` + `decode_tail_step`)
 - **Model:** `Qwen/Qwen3.5-0.8B` (`bfloat16`, `--enforce-eager`, `--language-model-only`, `--no-enable-prefix-caching`, `--max-num-seqs 64`, `--attention-config '{"backend":"CUSTOM"}'`)
 - **Command:**
   ```bash
@@ -22,4 +22,4 @@
 
 | Workload | Prompt Tokens | Output Tokens | Requests/s | Total Throughput (tok/s) | Output Throughput (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `8 × 2,048 / 64` (random dataset) | 16,384 | 512 | 4.91 | **10,367.03** | 314.15 |
+| `8 × 2,048 / 64` (random dataset) | 16,384 | 512 | 4.98 | **10,510.06** | 318.49 |

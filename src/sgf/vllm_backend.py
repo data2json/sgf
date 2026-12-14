@@ -339,7 +339,9 @@ def _sgf_batched_decode_tail_step_kernel(  # type: ignore[no-untyped-def]
     DecK_ptr,
     DecV_ptr,
     DecBias_ptr,
-    KUse_ptr,
+    QIn_ptr,
+    QOut_ptr,
+    KIn_ptr,
     Val_ptr,
     Cos_ptr,
     Sin_ptr,
@@ -353,8 +355,12 @@ def _sgf_batched_decode_tail_step_kernel(  # type: ignore[no-untyped-def]
     stride_dkn,
     stride_dbb,
     stride_dbh,
-    stride_kub,
-    stride_kuh,
+    stride_qib,
+    stride_qih,
+    stride_qob,
+    stride_qoh,
+    stride_kib,
+    stride_kih,
     stride_vb,
     stride_vh,
     stride_cos,
@@ -363,6 +369,7 @@ def _sgf_batched_decode_tail_step_kernel(  # type: ignore[no-untyped-def]
     lut_len,
     HEAD_DIM: tl.constexpr,
     HALF_ROT: tl.constexpr,
+    GROUPS: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ) -> None:
     pid_t = tl.program_id(0)
@@ -374,9 +381,30 @@ def _sgf_batched_decode_tail_step_kernel(  # type: ignore[no-untyped-def]
     t_start = tl.load(m_base + 1).to(tl.int32)
     q_start = tl.load(m_base + 2).to(tl.int32)
     true_pos = tl.load(m_base + 3).to(tl.float32)
+    delta = tl.load(m_base + 4).to(tl.int32)
 
     offs_half = tl.arange(0, HALF_ROT)
     offs_d = tl.arange(0, HEAD_DIM)
+
+    # Fused Q delta-RoPE shift on pid_t == 0 (eliminates separate _sgf_shift_qk_deltas_kernel)
+    if pid_t == 0 and tail_len >= 0:
+        abs_d = tl.where(delta < 0, -delta, delta)
+        cd = tl.load(Cos_ptr + abs_d * stride_cos + offs_half).to(tl.float32)
+        sd_raw = tl.load(Sin_ptr + abs_d * stride_cos + offs_half).to(tl.float32)
+        sd = tl.where(delta < 0, -sd_raw, sd_raw)
+        for g in tl.static_range(0, GROUPS):
+            hq = pid_h * GROUPS + g
+            qi_p = QIn_ptr + pid_b * stride_qib + hq * stride_qih
+            qo_p = QOut_ptr + pid_b * stride_qob + hq * stride_qoh
+            q_full = tl.load(qi_p + offs_d)
+            tl.store(qo_p + offs_d, q_full)
+            if delta != 0:
+                qx1 = tl.load(qi_p + offs_half).to(tl.float32)
+                qx2 = tl.load(qi_p + HALF_ROT + offs_half).to(tl.float32)
+                qy1 = (qx1 * cd - qx2 * sd).to(QOut_ptr.dtype.element_ty)
+                qy2 = (qx2 * cd + qx1 * sd).to(QOut_ptr.dtype.element_ty)
+                tl.store(qo_p + offs_half, qy1)
+                tl.store(qo_p + HALF_ROT + offs_half, qy2)
 
     tp_bh = TailPreK_ptr + pid_b * stride_tpb + pid_h * stride_tph
     dk_bh = DecK_ptr + pid_b * stride_dkb + pid_h * stride_dkh
@@ -399,24 +427,36 @@ def _sgf_batched_decode_tail_step_kernel(  # type: ignore[no-untyped-def]
             tl.store(dk_col + HALF_ROT + offs_half, y2)
             tl.store(db_bh + g_end + col, 0.0)
         elif col == tail_len:
-            ku_ptr = KUse_ptr + pid_b * stride_kub + pid_h * stride_kuh
+            ki_ptr = KIn_ptr + pid_b * stride_kib + pid_h * stride_kih
             va_ptr = Val_ptr + pid_b * stride_vb + pid_h * stride_vh
             dk_col = dk_bh + (g_end + col) * stride_dkn
             dv_col = dv_bh + (g_end + col) * stride_dkn
             pre_col = tp_bh + col * stride_tpn
 
-            k_full = tl.load(ku_ptr + offs_d)
+            k_full = tl.load(ki_ptr + offs_d)
             v_full = tl.load(va_ptr + offs_d)
             tl.store(dk_col + offs_d, k_full)
             tl.store(dv_col + offs_d, v_full)
             tl.store(pre_col + offs_d, k_full)
             tl.store(db_bh + g_end + col, 0.0)
 
+            k1 = tl.load(ki_ptr + offs_half).to(tl.float32)
+            k2 = tl.load(ki_ptr + HALF_ROT + offs_half).to(tl.float32)
+            if delta != 0:
+                abs_d = tl.where(delta < 0, -delta, delta)
+                cd = tl.load(Cos_ptr + abs_d * stride_cos + offs_half).to(tl.float32)
+                sd_raw = tl.load(Sin_ptr + abs_d * stride_cos + offs_half).to(tl.float32)
+                sd = tl.where(delta < 0, -sd_raw, sd_raw)
+                ks1 = k1 * cd - k2 * sd
+                ks2 = k2 * cd + k1 * sd
+                tl.store(dk_col + offs_half, ks1.to(DecK_ptr.dtype.element_ty))
+                tl.store(dk_col + HALF_ROT + offs_half, ks2.to(DecK_ptr.dtype.element_ty))
+                k1 = ks1
+                k2 = ks2
+
             pos_q = tl.minimum(tl.maximum(q_start, 0), lut_len - 1)
             cq = tl.load(Cos_ptr + pos_q * stride_cos + offs_half).to(tl.float32)
             sq = tl.load(Sin_ptr + pos_q * stride_cos + offs_half).to(tl.float32)
-            k1 = tl.load(ku_ptr + offs_half).to(tl.float32)
-            k2 = tl.load(ku_ptr + HALF_ROT + offs_half).to(tl.float32)
             u1 = (k1 * cq + k2 * sq).to(TailPreK_ptr.dtype.element_ty)
             u2 = (k2 * cq - k1 * sq).to(TailPreK_ptr.dtype.element_ty)
             tl.store(pre_col + offs_half, u1)
@@ -524,54 +564,8 @@ class SGFSessionPool:
         self._mono_cache_key: tuple[tuple[int, ...], tuple[int, ...]] | None = None
         # Tracks (layer_idx, req_id, gist_ver, rope_L, synced_L, is_dirty, g_end) in dec_*_buf[row]
         self.dec_slot_owner: list[tuple[int, str, int, int, int, bool, int] | None] = [None] * 16
-
+        self.dec_bias_buf.fill_(float("-inf"))
         half_rot = self.rotary_dim // 2
-        warm_key = (head_dim, half_rot, dtype)
-        if (
-            self.device.type == "cuda"
-            and head_dim in (64, 128, 256)
-            and half_rot in (16, 32, 64, 128)
-            and warm_key not in _WARMED_DEC_TAIL_KERNELS
-        ):
-            _WARMED_DEC_TAIL_KERNELS.add(warm_key)
-            dummy_qkv = torch.zeros((2, num_kv_heads, head_dim), dtype=dtype, device=self.device)
-            self.dec_meta_gpu.fill_(-1)
-            for warm_mt in (0, 1):
-                _sgf_batched_decode_tail_step_kernel[(1, num_kv_heads, 1)](
-                    self.dec_tail_pre_k,
-                    self.dec_tail_pos,
-                    self.dec_k_buf,
-                    self.dec_v_buf,
-                    self.dec_bias_buf,
-                    dummy_qkv,
-                    dummy_qkv,
-                    self.cos_lut,
-                    self.sin_lut,
-                    self.dec_meta_gpu,
-                    self.dec_tail_pre_k.stride(0),
-                    self.dec_tail_pre_k.stride(1),
-                    self.dec_tail_pre_k.stride(2),
-                    self.dec_tail_pos.stride(0),
-                    self.dec_k_buf.stride(0),
-                    self.dec_k_buf.stride(1),
-                    self.dec_k_buf.stride(2),
-                    self.dec_bias_buf.stride(0),
-                    self.dec_bias_buf.stride(1),
-                    dummy_qkv.stride(0),
-                    dummy_qkv.stride(1),
-                    dummy_qkv.stride(0),
-                    dummy_qkv.stride(1),
-                    self.cos_lut.stride(0),
-                    0,
-                    warm_mt,
-                    int(self.cos_lut.shape[0]),
-                    HEAD_DIM=head_dim,
-                    HALF_ROT=half_rot,
-                    BLOCK_T=4,
-                    num_warps=4,
-                )
-            self.dec_meta_gpu.zero_()
-            self.dec_bias_buf.fill_(float("-inf"))
 
         inv_warm_key = (head_dim, half_rot, dtype)
         if (
@@ -1197,7 +1191,6 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 device=self.pool.device,
             )
             dq = dqkv[:, : self.num_heads, :]
-            dk = dqkv[:, self.num_heads : self.num_heads + self.num_kv_heads, :]
             for k_w in (64, 65):
                 if k_w <= self.pool.dec_k_buf.shape[2]:
                     sgf_triton_attention(
@@ -1209,28 +1202,58 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                         out_lse=self.pool.lse_buf[:2, : self.num_heads],
                         out=dq.unsqueeze(2),
                     )
-            _sgf_shift_qk_deltas_kernel[(self.num_heads + self.num_kv_heads, 2)](
-                dq,
-                dk,
-                self.pool.q_shift_buf,
-                self.pool.k_shift_buf,
-                self.pool.cos_lut,
-                self.pool.sin_lut,
-                self.pool.dec_meta_gpu,
-                dq.stride(0),
-                dq.stride(1),
-                dk.stride(0),
-                dk.stride(1),
-                self.pool.q_shift_buf.stride(0),
-                self.pool.q_shift_buf.stride(1),
-                self.pool.k_shift_buf.stride(0),
-                self.pool.k_shift_buf.stride(1),
-                self.pool.cos_lut.stride(0),
-                self.num_heads,
-                HEAD_DIM=self.head_size,
-                HALF_ROT=half_rot,
-                num_warps=4,
+            groups_w = self.num_heads // self.num_kv_heads
+            dq_c = torch.zeros(
+                (2, self.num_heads, self.head_size), dtype=self.pool.dtype, device=self.pool.device
             )
+            dk_c = torch.zeros(
+                (2, self.num_kv_heads, self.head_size),
+                dtype=self.pool.dtype,
+                device=self.pool.device,
+            )
+            self.pool.dec_meta_gpu.fill_(-1)
+            for warm_mt in (0, 1):
+                _sgf_batched_decode_tail_step_kernel[(1, self.num_kv_heads, 1)](
+                    self.pool.dec_tail_pre_k,
+                    self.pool.dec_tail_pos,
+                    self.pool.dec_k_buf,
+                    self.pool.dec_v_buf,
+                    self.pool.dec_bias_buf,
+                    dq_c,
+                    self.pool.q_shift_buf,
+                    dk_c,
+                    dk_c,
+                    self.pool.cos_lut,
+                    self.pool.sin_lut,
+                    self.pool.dec_meta_gpu,
+                    self.pool.dec_tail_pre_k.stride(0),
+                    self.pool.dec_tail_pre_k.stride(1),
+                    self.pool.dec_tail_pre_k.stride(2),
+                    self.pool.dec_tail_pos.stride(0),
+                    self.pool.dec_k_buf.stride(0),
+                    self.pool.dec_k_buf.stride(1),
+                    self.pool.dec_k_buf.stride(2),
+                    self.pool.dec_bias_buf.stride(0),
+                    self.pool.dec_bias_buf.stride(1),
+                    dq_c.stride(0),
+                    dq_c.stride(1),
+                    self.pool.q_shift_buf.stride(0),
+                    self.pool.q_shift_buf.stride(1),
+                    dk_c.stride(0),
+                    dk_c.stride(1),
+                    dk_c.stride(0),
+                    dk_c.stride(1),
+                    self.pool.cos_lut.stride(0),
+                    0,
+                    warm_mt,
+                    int(self.pool.cos_lut.shape[0]),
+                    HEAD_DIM=self.head_size,
+                    HALF_ROT=half_rot,
+                    GROUPS=groups_w,
+                    BLOCK_T=4,
+                    num_warps=4,
+                )
+            self.pool.dec_meta_gpu.zero_()
 
     def _fill_kv_and_bias_into(
         self,
@@ -2104,45 +2127,25 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 meta_np[i, 3] = flat_meta[base_i + 3]
                 meta_np[i, 4] = flat_meta[base_i + 4]
             self.pool.dec_meta_gpu[:bsz].copy_(self.pool.dec_meta_cpu[:bsz], non_blocking=True)
+            v_sub = value[:bsz]
+            groups_d = self.num_heads // self.num_kv_heads
             if (
                 all_deltas_in_lut
                 and self.pool.device.type == "cuda"
                 and query.stride(-1) == 1
                 and key.stride(-1) == 1
             ):
-                q_sub = query[:bsz]
-                k_sub = key[:bsz]
+                q_in = query[:bsz]
                 q_out = self.pool.q_shift_buf[:bsz, : self.num_heads, :]
-                k_out = self.pool.k_shift_buf[:bsz, : self.num_kv_heads, :]
-                _sgf_shift_qk_deltas_kernel[(self.num_heads + self.num_kv_heads, bsz)](
-                    q_sub,
-                    k_sub,
-                    q_out,
-                    k_out,
-                    self.pool.cos_lut,
-                    self.pool.sin_lut,
-                    self.pool.dec_meta_gpu,
-                    q_sub.stride(0),
-                    q_sub.stride(1),
-                    k_sub.stride(0),
-                    k_sub.stride(1),
-                    q_out.stride(0),
-                    q_out.stride(1),
-                    k_out.stride(0),
-                    k_out.stride(1),
-                    self.pool.cos_lut.stride(0),
-                    self.num_heads,
-                    HEAD_DIM=self.head_size,
-                    HALF_ROT=half_rot,
-                    num_warps=4,
-                )
+                k_in = key[:bsz]
                 q_use = q_out
-                k_use = k_out
             else:
                 q_use = self.pool.shift_rope_batch_deltas(query[:bsz], deltas)
-                k_use = self.pool.shift_rope_batch_deltas(key[:bsz], deltas)
+                q_in = q_use
+                q_out = q_use
+                k_in = self.pool.shift_rope_batch_deltas(key[:bsz], deltas)
+                self.pool.dec_meta_gpu[:bsz, 4].zero_()
 
-            v_sub = value[:bsz]
             grid_t = (triton.cdiv(max_tail_plus1, 4), self.num_kv_heads, bsz)
             _sgf_batched_decode_tail_step_kernel[grid_t](
                 self.pool.dec_tail_pre_k,
@@ -2150,7 +2153,9 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 self.pool.dec_k_buf,
                 self.pool.dec_v_buf,
                 self.pool.dec_bias_buf,
-                k_use,
+                q_in,
+                q_out,
+                k_in,
                 v_sub,
                 self.pool.cos_lut,
                 self.pool.sin_lut,
@@ -2164,8 +2169,12 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 self.pool.dec_k_buf.stride(2),
                 self.pool.dec_bias_buf.stride(0),
                 self.pool.dec_bias_buf.stride(1),
-                k_use.stride(0),
-                k_use.stride(1),
+                q_in.stride(0),
+                q_in.stride(1),
+                q_out.stride(0),
+                q_out.stride(1),
+                k_in.stride(0),
+                k_in.stride(1),
                 v_sub.stride(0),
                 v_sub.stride(1),
                 self.pool.cos_lut.stride(0),
@@ -2174,6 +2183,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 lut_n,
                 HEAD_DIM=self.head_size,
                 HALF_ROT=half_rot,
+                GROUPS=groups_d,
                 BLOCK_T=4,
                 num_warps=4,
             )
