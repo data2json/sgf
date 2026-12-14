@@ -622,6 +622,9 @@ class SGFFieldLayer:
             (h, block_c_pow2), dtype=torch.int64, device=device
         )
         self._free_idx_buf: Tensor = torch.empty((h, b_max), dtype=torch.int32, device=device)
+        self._bulk_idx_buf: Tensor = (
+            torch.arange(c, dtype=torch.int32, device=device).unsqueeze(0).expand(h, c).contiguous()
+        )
         self._topic_sum_buf: Tensor = torch.zeros(
             (h, k_topics, d), dtype=torch.float32, device=device
         )
@@ -1033,6 +1036,68 @@ class SGFFieldLayer:
         m = int(k_pre.shape[1])
         if m == 0:
             return
+        h_kv = self.num_kv_heads
+        c = self.config.well_capacity
+        k_topics = self.config.heuristics.num_topics
+        if (
+            self.device.type == "cuda"
+            and self.head_dim in (32, 64, 128, 256)
+            and m <= c
+            and self._block_c_pow2 <= 1024
+        ):
+            self._topic_cnt_buf.zero_()
+            lut_t = self.sink_token_lut if self.sink_token_lut is not None else self.valid_mask
+            _sgf_token_topic_and_scatter_kernel[(m, h_kv)](
+                k_pre,
+                v,
+                positions,
+                self.bridge_token_ids,
+                lut_t,
+                self.codebook,
+                self._bulk_idx_buf,
+                self._topic_sum_buf,
+                self._topic_cnt_buf,
+                self.kappa,
+                self.nu,
+                self.mass,
+                self.pos,
+                self.attn_ema,
+                self.monopoly_steps,
+                self.topic_id,
+                self.valid_mask,
+                k_pre.stride(0),
+                k_pre.stride(1),
+                k_pre.stride(2),
+                v.stride(0),
+                v.stride(1),
+                v.stride(2),
+                positions.stride(0),
+                self.bridge_token_ids.stride(0),
+                m,
+                c,
+                c,
+                k_topics,
+                0,
+                0,
+                self.config.heuristics.cosine_eps,
+                HEAD_DIM=self.head_dim,
+                num_warps=4,
+            )
+            _sgf_update_codebook_ema_kernel[(k_topics, h_kv)](
+                self.codebook,
+                self.codebook_initialized,
+                self._topic_sum_buf,
+                self._topic_cnt_buf,
+                k_topics,
+                self.config.heuristics.topic_ema_rate,
+                HEAD_DIM=self.head_dim,
+                num_warps=4,
+            )
+            self._max_active_wells = m
+            self.has_gist = True
+            self.gist_version += 1
+            return
+
         keep_mask = torch.ones((self.num_kv_heads, m), dtype=torch.bool, device=self.device)
         topics = self._assign_and_update_topics(k_pre, keep_mask)
         self.kappa[:, :m, :].copy_(k_pre.to(dtype=self.dtype))
