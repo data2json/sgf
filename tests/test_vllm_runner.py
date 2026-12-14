@@ -269,23 +269,15 @@ def test_optional_the_and_three_step_superseding_chain() -> None:
         assert not store.meta[r2.record_id].is_active
         assert store.meta[r3.record_id].is_active
 
-        # Verify A -> B -> C filtering drops BOTH A (r1) and B (r2), keeping only C (r3)
+        # Verify runner's filter_superseded_candidates drops BOTH A (r1) and B (r2), keeping C (r3)
+        from sgf.vllm_runner import filter_superseded_candidates
+
         cands = [
             (store.get_record(r1.record_id), 1.0),
             (store.get_record(r2.record_id), 1.0),
             (r3, 1.0),
         ]
-        active_ea_keys = {
-            rec.entity_attr_key
-            for rec, _ in cands
-            if rec.is_active and rec.entity_attr_key is not None
-        }
-        filtered = [
-            rec
-            for rec, _ in cands
-            if rec.is_active
-            or (rec.entity_attr_key is None or rec.entity_attr_key not in active_ea_keys)
-        ]
-        assert [r.record_id for r in filtered] == [r3.record_id]
+        filtered = filter_superseded_candidates(cands)
+        assert [rec.record_id for rec, _ in filtered] == [r3.record_id]
     finally:
         store.close()

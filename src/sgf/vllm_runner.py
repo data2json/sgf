@@ -40,6 +40,29 @@ from sgf.vllm_backend import (
 _RUNNER_LOCK = threading.Lock()
 
 
+def filter_superseded_candidates(
+    candidates: list[tuple[OrbitalRecord, float]],
+) -> list[tuple[OrbitalRecord, float]]:
+    """Drop retired records whose `(entity, attr)` key has an active candidate (`A -> B -> C`)."""
+    active_ea_keys = {
+        rec.entity_attr_key
+        for rec, _ in candidates
+        if rec.is_active and rec.entity_attr_key is not None
+    }
+    superseded_ids = {
+        rec.supersedes_id for rec, _ in candidates if rec.is_active and rec.supersedes_id
+    }
+    return [
+        (rec, score)
+        for rec, score in candidates
+        if rec.is_active
+        or (
+            rec.record_id not in superseded_ids
+            and (rec.entity_attr_key is None or rec.entity_attr_key not in active_ea_keys)
+        )
+    ]
+
+
 class SGFVLLMRunner:
     """Two-tier SGF orchestrator for vLLM V1 (`SGFAttentionBackend` + `OrbitalStore`)."""
 
@@ -120,24 +143,7 @@ class SGFVLLMRunner:
         from vllm import SamplingParams
 
         r_max = self.config.recalled_max
-        # Drop retired records whose (entity, attr) key has an active candidate (handles A->B->C).
-        active_ea_keys = {
-            rec.entity_attr_key
-            for rec, _ in candidates
-            if rec.is_active and rec.entity_attr_key is not None
-        }
-        superseded_ids = {
-            rec.supersedes_id for rec, _ in candidates if rec.is_active and rec.supersedes_id
-        }
-        filtered = [
-            (rec, score)
-            for rec, score in candidates
-            if rec.is_active
-            or (
-                rec.record_id not in superseded_ids
-                and (rec.entity_attr_key is None or rec.entity_attr_key not in active_ea_keys)
-            )
-        ]
+        filtered = filter_superseded_candidates(candidates)
         # Sort by Stage 1 score descending to pick top candidates fitting R_max.
         ranked = sorted(filtered, key=lambda x: x[1], reverse=True)
         chosen: list[OrbitalRecord] = []
