@@ -90,8 +90,8 @@ _SPLIT_RE = re.compile(r"(?<=[.!?;])\s+|\n+")
 # Assignment / entity-attribute patterns
 _ASSIGN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]{0,31})\s*(?::=|=|:)\s*([A-Za-z0-9_.\-'\"]+)")
 _OF_IS_RE = re.compile(
-    r"\b(?:the\s+)?([A-Za-z][A-Za-z0-9_ ]{1,24}?)\s+(?:of|for)\s+"
-    r"([A-Za-z][A-Za-z0-9_-]{1,31})\s+(?:is|was|equals|now\s+is)\s+([^\s.,;]+)",
+    r"\bthe\s+([A-Za-z][A-Za-z0-9_ ]{1,24}?)\s+(?:of|for)\s+"
+    r"([A-Za-z][A-Za-z0-9_ -]{1,31}?)\s+(?:is(?:\s+now)?|was|equals|now\s+is)\s+([^\s.,;]+)",
     re.IGNORECASE,
 )
 _POSSESSIVE_IS_RE = re.compile(
@@ -121,17 +121,19 @@ def extract_entity_and_attr(text: str) -> tuple[tuple[str, str] | None, tuple[st
     for m in _ASSIGN_RE.finditer(text):
         lhs = m.group(1).strip().lower()
         rhs = m.group(2).strip().lower()
+        if rhs in _STOPWORDS:
+            continue
         entities.add(lhs)
-        if re.match(r"^[a-z][a-z0-9_]*$", rhs) and rhs not in _STOPWORDS:
+        if re.match(r"^[a-z][a-z0-9_]*$", rhs):
             entities.add(rhs)
         if ea_key is None and lhs not in _STOPWORDS:
             ea_key = (lhs, "value")
 
-    # 2. "The <attr> of <entity> is <val>"
+    # 2. "The <attr> of/for <entity> is [now] <val>"
     m_of = _OF_IS_RE.search(text)
     if m_of is not None:
         attr = re.sub(r"\s+", "_", m_of.group(1).strip().lower())
-        ent = m_of.group(2).strip().lower()
+        ent = re.sub(r"\s+", "_", m_of.group(2).strip().lower())
         entities.add(ent)
         if ea_key is None:
             ea_key = (ent, attr)

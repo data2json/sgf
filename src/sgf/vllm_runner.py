@@ -115,8 +115,17 @@ class SGFVLLMRunner:
         from vllm import SamplingParams
 
         r_max = self.config.recalled_max
+        # Drop retired records when their active superseding replacement is also a candidate.
+        superseded_ids = {
+            rec.supersedes_id for rec, _ in candidates if rec.is_active and rec.supersedes_id
+        }
+        filtered = [
+            (rec, score)
+            for rec, score in candidates
+            if rec.is_active or rec.record_id not in superseded_ids
+        ]
         # Sort by Stage 1 score descending to pick top candidates fitting R_max.
-        ranked = sorted(candidates, key=lambda x: x[1], reverse=True)
+        ranked = sorted(filtered, key=lambda x: x[1], reverse=True)
         chosen: list[OrbitalRecord] = []
         tok_budget = 0
         for rec, _ in ranked:

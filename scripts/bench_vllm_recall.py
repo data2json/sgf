@@ -60,10 +60,15 @@ _TEMPLATES = (
 
 
 def _make_doc(total_lines: int, needle_line: int, needle_text: str) -> str:
+    return _make_multi_doc(total_lines, [(needle_line, needle_text)])
+
+
+def _make_multi_doc(total_lines: int, needles: list[tuple[int, str]]) -> str:
+    needle_map = dict(needles)
     lines: list[str] = []
     for i in range(total_lines):
-        if i == needle_line:
-            lines.append(needle_text + "\n")
+        if i in needle_map:
+            lines.append(needle_map[i] + "\n")
         else:
             tmpl = _TEMPLATES[i % len(_TEMPLATES)]
             sub = _SUBSYSTEMS[(i * 3 + 1) % len(_SUBSYSTEMS)]
@@ -154,6 +159,63 @@ def main() -> None:
             _make_doc(4570, 2285, "The deep orbital passkey is DEEP-ORBIT-9921."),
             "What is the deep orbital passkey? Reply with only the code.",
             "DEEP-ORBIT-9921",
+        ),
+        # Contested 5-hop variable tracking at ~128K (both V1..V5 & W1..W5 in doc)
+        (
+            "128K_vt_5hop_V5",
+            True,
+            _make_multi_doc(
+                4550,
+                [
+                    (400, "Variable V1 = 847291."),
+                    (700, "Variable W1 = 319042."),
+                    (1100, "Variable V2 = V1."),
+                    (1400, "Variable W2 = W1."),
+                    (1900, "Variable V3 = V2."),
+                    (2200, "Variable W3 = W2."),
+                    (2700, "Variable V4 = V3."),
+                    (3000, "Variable W4 = W3."),
+                    (3400, "Variable V5 = V4."),
+                    (3700, "Variable W5 = W4."),
+                ],
+            ),
+            "What is the numeric value of variable V5? Reply with only the number.",
+            "847291",
+        ),
+        (
+            "128K_vt_5hop_W5",
+            True,
+            _make_multi_doc(
+                4550,
+                [
+                    (400, "Variable V1 = 847291."),
+                    (700, "Variable W1 = 319042."),
+                    (1100, "Variable V2 = V1."),
+                    (1400, "Variable W2 = W1."),
+                    (1900, "Variable V3 = V2."),
+                    (2200, "Variable W3 = W2."),
+                    (2700, "Variable V4 = V3."),
+                    (3000, "Variable W4 = W3."),
+                    (3400, "Variable V5 = V4."),
+                    (3700, "Variable W5 = W4."),
+                ],
+            ),
+            "What is the numeric value of variable W5? Reply with only the number.",
+            "319042",
+        ),
+        # Competing-value update at ~128K (early value superseded mid-document)
+        (
+            "128K_competing_update",
+            True,
+            _make_multi_doc(
+                4550,
+                [
+                    (800, "The vault code for Project Orion is ALPHA-111."),
+                    (2600, "Update: the vault code for Project Orion is now BETA-999."),
+                ],
+            ),
+            "What is the current vault code for Project Orion? Reply with only the code.",
+            "BETA-999",
         ),
     ]
 
