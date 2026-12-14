@@ -654,7 +654,14 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             loc_list: list[int] = attn_metadata.query_start_loc.tolist()
             n_reqs = len(loc_list) - 1
             query_lens = [loc_list[i + 1] - loc_list[i] for i in range(n_reqs)]
-            req_ids = [f"vllm_slot_{i}" for i in range(n_reqs)]
+            # Prefer stable physical block-0 ID so mixed-length continuous batching
+            # never aliases requests when batch indices shift.
+            bt = getattr(attn_metadata, "block_table", None)
+            if bt is not None and bt.ndim == 2 and bt.shape[0] >= n_reqs and bt.shape[1] >= 1:
+                blk0: list[int] = bt[:n_reqs, 0].tolist()
+                req_ids = [f"vllm_blk_{b0}" for b0 in blk0]
+            else:
+                req_ids = [f"vllm_slot_{i}" for i in range(n_reqs)]
             if hasattr(attn_metadata, "seq_lens") and attn_metadata.seq_lens is not None:
                 seq_lens_list: list[int] = attn_metadata.seq_lens.tolist()
                 for i, (rid, ql) in enumerate(zip(req_ids, query_lens, strict=True)):
