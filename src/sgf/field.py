@@ -21,7 +21,7 @@ _WARMED_MERGE_KERNELS: set[tuple[int, int, int, torch.dtype]] = set()
 _WARMED_FRAME_POS_KERNELS: set[int] = set()
 
 
-@triton.jit  # type: ignore[untyped-decorator]
+@triton.jit
 def _triton_fmax(a, b):  # type: ignore[no-untyped-def]
     return tl.maximum(a, b)
 
@@ -159,9 +159,9 @@ def _sgf_token_topic_and_scatter_kernel(  # type: ignore[no-untyped-def]
         keep = True
 
     offs_d = tl.arange(0, HEAD_DIM)
-    k_in = tl.load(
-        K_in_ptr + pid_h * stride_kih + pid_m * stride_kim + offs_d * stride_kid
-    ).to(tl.float32)
+    k_in = tl.load(K_in_ptr + pid_h * stride_kih + pid_m * stride_kim + offs_d * stride_kid).to(
+        tl.float32
+    )
     v_in = tl.load(V_in_ptr + pid_h * stride_vih + pid_m * stride_vim + offs_d * stride_vid)
     pos_in = tl.load(Pos_in_ptr + pid_m * stride_pim).to(tl.float32)
 
@@ -169,7 +169,7 @@ def _sgf_token_topic_and_scatter_kernel(  # type: ignore[no-untyped-def]
     cb_h_base = Codebook_ptr + pid_h * k_topics * HEAD_DIM
 
     best_sim = -1.0e30
-    best_topic = 0
+    best_topic = tl.full((), 0, dtype=tl.int32)
     for t in range(0, k_topics):
         cb_t = tl.load(cb_h_base + t * HEAD_DIM + offs_d).to(tl.float32)
         cb_norm = cb_t / (tl.sqrt(tl.sum(cb_t * cb_t, axis=0)) + cosine_eps)
@@ -222,6 +222,7 @@ def _sgf_update_codebook_ema_kernel(  # type: ignore[no-untyped-def]
     if cnt > 0.0:
         sum_k = tl.load(sum_ptrs).to(tl.float32)
         tl.store(sum_ptrs, 0.0)
+        tl.store(TopicCnt_ptr + idx_tk, 0.0)
         mean_k = sum_k / cnt
         cb_ptrs = Codebook_ptr + idx_tk * HEAD_DIM + offs_d
         init_ptr = CbInit_ptr + idx_tk
@@ -242,9 +243,11 @@ def _sgf_select_disjoint_pairs_kernel(  # type: ignore[no-untyped-def]
     PairI_ptr,
     PairJ_ptr,
     NumPairs_ptr,
+    FreeIdx_ptr,
     cap,
     n_wells,
     max_pairs,
+    b_max,
     BLOCK_C: tl.constexpr,
 ) -> None:
     pid_h = tl.program_id(0)
@@ -259,6 +262,14 @@ def _sgf_select_disjoint_pairs_kernel(  # type: ignore[no-untyped-def]
     excess = tl.maximum(n_active - n_wells, 0)
     if excess == 0:
         tl.store(NumPairs_ptr + pid_h, 0)
+        is_free0 = mask_c & (~valid)
+        f0 = is_free0.to(tl.int32)
+        r0 = tl.cumsum(f0, axis=0) - f0
+        tl.store(
+            FreeIdx_ptr + pid_h * b_max + r0,
+            offs_c.to(tl.int32),
+            mask=is_free0 & (r0 < b_max),
+        )
         return
 
     nn_cost = tl.load(NNCost_ptr + h_off + offs_c, mask=valid, other=float("inf")).to(tl.float32)
@@ -346,6 +357,22 @@ def _sgf_select_disjoint_pairs_kernel(  # type: ignore[no-untyped-def]
     tl.store(PairJ_ptr + p_base + offs_c, out_j, mask=do_take)
     n_take = tl.sum(do_take.to(tl.int32), axis=0)
     tl.store(NumPairs_ptr + pid_h, n_take)
+
+    # Pre-populate FreeIdx_ptr for the next absorb_tokens call (eliminating find_free launch)
+    tl.debug_barrier()
+    tl.store(InDeg_ptr + h_off + offs_c, valid.to(tl.int32), mask=mask_c)
+    tl.debug_barrier()
+    tl.store(InDeg_ptr + h_off + out_j, 0, mask=do_take)
+    tl.debug_barrier()
+    post_valid = tl.load(InDeg_ptr + h_off + offs_c, mask=mask_c, other=1) != 0
+    is_free = mask_c & (~post_valid)
+    free_int = is_free.to(tl.int32)
+    free_rank = tl.cumsum(free_int, axis=0) - free_int
+    tl.store(
+        FreeIdx_ptr + pid_h * b_max + free_rank,
+        offs_c.to(tl.int32),
+        mask=is_free & (free_rank < b_max),
+    )
 
 
 @triton.jit  # type: ignore[untyped-decorator]
@@ -621,7 +648,14 @@ class SGFFieldLayer:
         self._best_leaf_buf: Tensor = torch.empty(
             (h, block_c_pow2), dtype=torch.int64, device=device
         )
-        self._free_idx_buf: Tensor = torch.empty((h, b_max), dtype=torch.int32, device=device)
+        self._free_idx_buf: Tensor = (
+            torch.arange(b_max, dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(h, b_max)
+            .contiguous()
+        )
+        self._init_free_idx: Tensor = self._free_idx_buf.clone()
+        self._free_idx_valid: bool = True
         self._bulk_idx_buf: Tensor = (
             torch.arange(c, dtype=torch.int32, device=device).unsqueeze(0).expand(h, c).contiguous()
         )
@@ -657,12 +691,8 @@ class SGFFieldLayer:
                 # Warm both m%16==0 and m%16!=0 + unaligned slice pointer (m=0 writes nothing;
                 # m=1 gets reset immediately after warmup)
                 p_view = self.bridge_pos[1:] if (warm_m == 1 and b_max > 1) else self.bridge_pos
-                k_view = (
-                    self.bridge_k[:, 1:, :] if (warm_m == 1 and b_max > 1) else self.bridge_k
-                )
-                v_view = (
-                    self.bridge_v[:, 1:, :] if (warm_m == 1 and b_max > 1) else self.bridge_v
-                )
+                k_view = self.bridge_k[:, 1:, :] if (warm_m == 1 and b_max > 1) else self.bridge_k
+                v_view = self.bridge_v[:, 1:, :] if (warm_m == 1 and b_max > 1) else self.bridge_v
                 _sgf_token_topic_and_scatter_kernel[(b_max, h)](
                     k_view,
                     v_view,
@@ -728,9 +758,11 @@ class SGFFieldLayer:
                 self._pair_i_buf,
                 self._pair_j_buf,
                 self._num_pairs_buf,
+                self._free_idx_buf,
                 c,
                 config.n_wells,
                 max_pairs,
+                b_max,
                 BLOCK_C=block_c_pow2,
                 num_warps=4,
             )
@@ -761,6 +793,8 @@ class SGFFieldLayer:
             )
             self._topic_sum_buf.zero_()
             self._topic_cnt_buf.zero_()
+            self._free_idx_buf.copy_(self._init_free_idx)
+            self._free_idx_valid = True
             self.codebook.zero_()
             self.codebook_initialized.fill_(False)
             self.mass.zero_()
@@ -814,13 +848,18 @@ class SGFFieldLayer:
         )
         return sum(t.numel() * t.element_size() for t in tensors)
 
-    def reset(self) -> None:
+    def reset(self, active_heads: int | None = None) -> None:
         """Reset all logical state in-place so pre-allocated GPU buffers can be recycled."""
-        self.mass.zero_()
-        self.attn_ema.zero_()
-        self.monopoly_steps.zero_()
-        self.valid_mask.fill_(False)
-        self.codebook_initialized.fill_(False)
+        h_use = self.num_kv_heads if active_heads is None else active_heads
+        self.mass[:h_use].zero_()
+        self.attn_ema[:h_use].zero_()
+        self.monopoly_steps[:h_use].zero_()
+        self.valid_mask[:h_use].fill_(False)
+        self.codebook_initialized[:h_use].fill_(False)
+        self._topic_cnt_buf[:h_use].zero_()
+        self._topic_sum_buf[:h_use].zero_()
+        self._free_idx_buf[:h_use].copy_(self._init_free_idx[:h_use])
+        self._free_idx_valid = True
         self.anchor_len = 0
         self.recalled_len = 0
         self.bridge_len = 0
@@ -884,6 +923,7 @@ class SGFFieldLayer:
         v: Tensor,
         positions: Tensor,
         token_ids: Tensor | None = None,
+        active_heads: int | None = None,
     ) -> None:
         """Absorb a batch of tokens (length m <= B) into gist wells and merge to N_wells.
 
@@ -894,6 +934,7 @@ class SGFFieldLayer:
             v: `[H_kv, m, D_h]` values.
             positions: `[m]` fp32 true token positions.
             token_ids: Optional `[m]` int64 token IDs for sink filtering.
+            active_heads: Optional prefix of heads `<= num_kv_heads` to process.
         """
         m = k_pre.shape[1]
         if m == 0:
@@ -903,7 +944,7 @@ class SGFFieldLayer:
                 f"absorb_tokens batch size {m} exceeds bridge_size {self.config.bridge_size}"
             )
 
-        h_kv = self.num_kv_heads
+        h_kv = self.num_kv_heads if active_heads is None else active_heads
         c = self.config.well_capacity
         b_max = self.config.bridge_size
         k_topics = self.config.heuristics.num_topics
@@ -922,17 +963,18 @@ class SGFFieldLayer:
             lut_t = self.sink_token_lut if self.sink_token_lut is not None else self.valid_mask
             vocab_sz = int(self.sink_token_lut.shape[0]) if self.sink_token_lut is not None else 0
 
-            _sgf_find_free_and_zero_topics_kernel[(h_kv,)](
-                self.valid_mask,
-                self._free_idx_buf,
-                self._topic_cnt_buf,
-                c,
-                b_max,
-                k_topics,
-                BLOCK_C=self._block_c_pow2,
-                BLOCK_K=self._block_k_pow2,
-                num_warps=4,
-            )
+            if not self._free_idx_valid:
+                _sgf_find_free_and_zero_topics_kernel[(h_kv,)](
+                    self.valid_mask,
+                    self._free_idx_buf,
+                    self._topic_cnt_buf,
+                    c,
+                    b_max,
+                    k_topics,
+                    BLOCK_C=self._block_c_pow2,
+                    BLOCK_K=self._block_k_pow2,
+                    num_warps=4,
+                )
             _sgf_token_topic_and_scatter_kernel[(b_max, h_kv)](
                 k_pre,
                 v,
@@ -979,6 +1021,7 @@ class SGFFieldLayer:
                 HEAD_DIM=self.head_dim,
                 num_warps=4,
             )
+            self._free_idx_valid = False
         else:
             # 1. Sink filter
             if (
@@ -1026,18 +1069,25 @@ class SGFFieldLayer:
         self._max_active_wells += m
         if self._max_active_wells > self.config.n_wells:
             excess_upper = self._max_active_wells - self.config.n_wells
-            self._merge_to_budget(max_merges_needed=excess_upper)
+            self._merge_to_budget(max_merges_needed=excess_upper, active_heads=h_kv)
             self._max_active_wells = self.config.n_wells
         self.has_gist = True
         self.gist_version += 1
 
-    def bulk_init_wells(self, k_pre: Tensor, v: Tensor, positions: Tensor) -> None:
+    def bulk_init_wells(
+        self,
+        k_pre: Tensor,
+        v: Tensor,
+        positions: Tensor,
+        active_heads: int | None = None,
+    ) -> None:
         """One-shot direct initialization of up to N_wells into an empty layer (zero merge)."""
         m = int(k_pre.shape[1])
         if m == 0:
             return
-        h_kv = self.num_kv_heads
+        h_kv = self.num_kv_heads if active_heads is None else active_heads
         c = self.config.well_capacity
+        b_max = self.config.bridge_size
         k_topics = self.config.heuristics.num_topics
         if (
             self.device.type == "cuda"
@@ -1045,7 +1095,7 @@ class SGFFieldLayer:
             and m <= c
             and self._block_c_pow2 <= 1024
         ):
-            self._topic_cnt_buf.zero_()
+            self._topic_cnt_buf[:h_kv].zero_()
             lut_t = self.sink_token_lut if self.sink_token_lut is not None else self.valid_mask
             _sgf_token_topic_and_scatter_kernel[(m, h_kv)](
                 k_pre,
@@ -1093,6 +1143,11 @@ class SGFFieldLayer:
                 HEAD_DIM=self.head_dim,
                 num_warps=4,
             )
+            if m + b_max <= c:
+                self._free_idx_buf[:h_kv].copy_(self._bulk_idx_buf[:h_kv, m : m + b_max])
+                self._free_idx_valid = True
+            else:
+                self._free_idx_valid = False
             self._max_active_wells = m
             self.has_gist = True
             self.gist_version += 1
@@ -1112,7 +1167,7 @@ class SGFFieldLayer:
         self.has_gist = True
         self.gist_version += 1
 
-    def _merge_to_budget(self, max_merges_needed: int) -> None:
+    def _merge_to_budget(self, max_merges_needed: int, active_heads: int | None = None) -> None:
         """Reduce active wells per head to <= N_wells via 2 fused mutual-NN rounds.
 
         Two rounds eliminate high-dimensional hubness leftovers (where 1 round on
@@ -1122,11 +1177,13 @@ class SGFFieldLayer:
         h_cfg = self.config.heuristics
         n_wells = self.config.n_wells
         cap = self.config.well_capacity
+        b_max = self.config.bridge_size
+        h_use = self.num_kv_heads if active_heads is None else active_heads
         slot_arange = self._slot_arange  # [1, C]
-        k_step = min(max(max_merges_needed + self.config.bridge_size, 1), cap // 2)
+        k_step = min(max(max_merges_needed + b_max, 1), cap // 2)
         step_rank = self._step_rank_c[:, :k_step]
 
-        n_rounds = 1 if (cap >= 256 and max_merges_needed <= self.config.bridge_size) else 2
+        n_rounds = 1 if (cap >= 256 and max_merges_needed <= b_max) else 2
         if (
             self.device.type == "cuda"
             and self.head_dim in (32, 64, 128, 256)
@@ -1134,16 +1191,16 @@ class SGFFieldLayer:
         ):
             for _ in range(n_rounds):
                 compute_merge_nearest_neighbors(
-                    self.kappa,
-                    self.mass,
-                    self.attn_ema,
-                    self.topic_id,
-                    self.valid_mask,
+                    self.kappa[:h_use],
+                    self.mass[:h_use],
+                    self.attn_ema[:h_use],
+                    self.topic_id[:h_use],
+                    self.valid_mask[:h_use],
                     h_cfg,
-                    out_cost=self._nn_cost_buf,
-                    out_idx=self._nn_idx_buf,
+                    out_cost=self._nn_cost_buf[:h_use],
+                    out_idx=self._nn_idx_buf[:h_use],
                 )
-                _sgf_select_disjoint_pairs_kernel[(self.num_kv_heads,)](
+                _sgf_select_disjoint_pairs_kernel[(h_use,)](
                     self.valid_mask,
                     self._nn_cost_buf,
                     self._nn_idx_buf,
@@ -1152,13 +1209,15 @@ class SGFFieldLayer:
                     self._pair_i_buf,
                     self._pair_j_buf,
                     self._num_pairs_buf,
+                    self._free_idx_buf,
                     cap,
                     n_wells,
                     self._max_pairs,
+                    b_max,
                     BLOCK_C=self._block_c_pow2,
                     num_warps=4,
                 )
-                _sgf_combine_pairs_kernel[(self._max_pairs, self.num_kv_heads)](
+                _sgf_combine_pairs_kernel[(self._max_pairs, h_use)](
                     self.kappa,
                     self.nu,
                     self.mass,
@@ -1175,6 +1234,7 @@ class SGFFieldLayer:
                     HEAD_DIM=self.head_dim,
                     num_warps=4,
                 )
+            self._free_idx_valid = True
             return
 
         for _ in range(n_rounds):

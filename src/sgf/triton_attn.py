@@ -127,9 +127,7 @@ def _sgf_attn_fwd_kernel(  # type: ignore[no-untyped-def]
     if WRITE_LSE:
         last_mask = offs_m == (q_len - 1)
         lse_val = tl.where(l_i > 0.0, m_i + tl.log(l_i), float("inf"))
-        lse_ptrs = (
-            LSE_ptr + pid_b * stride_lseb + h_q * stride_lseh + (offs_m - (q_len - 1))
-        )
+        lse_ptrs = LSE_ptr + pid_b * stride_lseb + h_q * stride_lseh + (offs_m - (q_len - 1))
         tl.store(lse_ptrs, lse_val, mask=last_mask)
 
     inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
@@ -152,6 +150,7 @@ def sgf_triton_attention(
     slot_bias: Tensor,
     sm_scale: float | None = None,
     out_lse: Tensor | None = None,
+    out: Tensor | None = None,
 ) -> Tensor:
     """Compute SGF attention with per-slot `+ln(M_i)` bias using a fused Triton kernel.
 
@@ -162,6 +161,7 @@ def sgf_triton_attention(
         slot_bias: `[B, H_kv, K]` fp32 additive bias (`0.0` exact, `+ln(M_i)` gist, `-inf` empty).
         sm_scale: Optional attention scale (defaults to `1 / sqrt(D_h)`).
         out_lse: Optional `[B, H_q]` fp32 tensor populated with last-query log-sum-exp.
+        out: Optional pre-allocated `[B, H_q, Q, D_h]` output tensor with `stride(-1) == 1`.
 
     Returns:
         `out`: `[B, H_q, Q, D_h]` attention output in `q.dtype`.
@@ -187,7 +187,15 @@ def sgf_triton_attention(
         if (slot_bias.stride(-1) == 1 and slot_bias.dtype == torch.float32)
         else slot_bias.to(dtype=torch.float32).contiguous()
     )
-    out = torch.empty((bsz, h_q, q_len, head_dim), dtype=q.dtype, device=q.device)
+    if (
+        out is not None
+        and out.shape == (bsz, h_q, q_len, head_dim)
+        and out.dtype == q.dtype
+        and out.stride(-1) == 1
+    ):
+        out_t = out
+    else:
+        out_t = torch.empty((bsz, h_q, q_len, head_dim), dtype=q.dtype, device=q.device)
 
     use_tc = q.dtype in (torch.bfloat16, torch.float16)
     write_lse = out_lse is not None
@@ -205,7 +213,7 @@ def sgf_triton_attention(
         k_c,
         v_c,
         b_c,
-        out,
+        out_t,
         lse_t,
         q_c.stride(0),
         q_c.stride(1),
@@ -222,10 +230,10 @@ def sgf_triton_attention(
         b_c.stride(0),
         b_c.stride(1),
         b_c.stride(2),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        out.stride(3),
+        out_t.stride(0),
+        out_t.stride(1),
+        out_t.stride(2),
+        out_t.stride(3),
         lse_t.stride(0),
         lse_t.stride(1),
         q_len,
@@ -241,4 +249,4 @@ def sgf_triton_attention(
         num_stages=2 if use_tc else 1,
         num_warps=4,
     )
-    return out
+    return out_t

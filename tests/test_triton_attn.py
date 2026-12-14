@@ -151,6 +151,26 @@ def test_vllm_sgf_session_pool_and_forward() -> None:
     for rid in ("b0", "b1", "s0", "s1"):
         pool.release_request(rid)
 
+    # Verify batched same-length empty prefill matches single-request empty prefill
+    q_bp = torch.randn(320, 8, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    k_bp = torch.randn(320, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    v_bp = torch.randn(320, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    out_bp = impl.forward(
+        None, q_bp, k_bp, v_bp, None, SimpleNamespace(req_ids=["bp0", "bp1"], query_lens=[160, 160])
+    )
+    out_sp0 = impl.forward_single_request("sp0", q_bp[:160], k_bp[:160], v_bp[:160])
+    out_sp1 = impl.forward_single_request("sp1", q_bp[160:], k_bp[160:], v_bp[160:])
+    assert torch.allclose(out_bp[:160], out_sp0, atol=1e-2)
+    assert torch.allclose(out_bp[160:], out_sp1, atol=1e-2)
+    assert torch.allclose(
+        pool.get_or_create(3, "bp0").mass, pool.get_or_create(3, "sp0").mass, atol=1e-3
+    )
+    assert torch.allclose(
+        pool.get_or_create(3, "bp1").mass, pool.get_or_create(3, "sp1").mass, atol=1e-3
+    )
+    for rid in ("bp0", "bp1", "sp0", "sp1"):
+        pool.release_request(rid)
+
     # Verify anchor pinning + true-position -> bounded-frame RoPE shift invariance
     from sgf.rope import apply_rope_pos
 

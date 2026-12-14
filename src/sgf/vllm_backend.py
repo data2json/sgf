@@ -498,9 +498,7 @@ class SGFSessionPool:
         )
         self.dec_meta_cpu: Tensor = torch.zeros((16, 5), dtype=torch.int32, device="cpu")
         self.dec_meta_gpu: Tensor = torch.zeros((16, 5), dtype=torch.int32, device=self.device)
-        self.q_shift_buf: Tensor = torch.empty(
-            (16, 64, head_dim), dtype=dtype, device=self.device
-        )
+        self.q_shift_buf: Tensor = torch.empty((16, 64, head_dim), dtype=dtype, device=self.device)
         self.k_shift_buf: Tensor = torch.empty(
             (16, num_kv_heads, head_dim), dtype=dtype, device=self.device
         )
@@ -651,6 +649,22 @@ class SGFSessionPool:
         self.id_slot_len: dict[tuple[int, str], int] = {}
         self._next_id_slot: int = 0
         self.max_id_slots: int = 16
+        self._batch_prefill_field: SGFFieldLayer | None = None
+        if self.device.type == "cuda":
+            self.get_batch_prefill_field(8)
+
+    def get_batch_prefill_field(self, min_reqs: int) -> SGFFieldLayer:
+        """Return reusable multi-request `SGFFieldLayer` workspace (`>= min_reqs * H_kv` heads)."""
+        need_h = max(8, min_reqs) * self.num_kv_heads
+        if self._batch_prefill_field is None or self._batch_prefill_field.num_kv_heads < need_h:
+            self._batch_prefill_field = SGFFieldLayer(
+                num_kv_heads=need_h,
+                head_dim=self.head_dim,
+                config=self.sgf_config,
+                device=self.device,
+                dtype=self.dtype,
+            )
+        return self._batch_prefill_field
 
     def get_id_slot(self, layer_idx: int, req_id: str) -> int | None:
         key = (layer_idx, req_id)
@@ -919,7 +933,8 @@ class SGFSessionPool:
         key = (layer_idx, req_id)
         layer = self._layers.get(key)
         if layer is not None:
-            self._layers.move_to_end(key)
+            if len(self._layers) >= self.max_resident_requests:
+                self._layers.move_to_end(key)
             return layer
         if self._free_layers:
             layer = self._free_layers.pop()
@@ -1141,6 +1156,17 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             )
             dq = dqkv[:, : self.num_heads, :]
             dk = dqkv[:, self.num_heads : self.num_heads + self.num_kv_heads, :]
+            for k_w in (64, 65):
+                if k_w <= self.pool.dec_k_buf.shape[2]:
+                    sgf_triton_attention(
+                        q1,
+                        self.pool.dec_k_buf[:2, :, :k_w, :],
+                        self.pool.dec_v_buf[:2, :, :k_w, :],
+                        self.pool.dec_bias_buf[:2, :, :k_w],
+                        sm_scale=self.scale,
+                        out_lse=self.pool.lse_buf[:2, : self.num_heads],
+                        out=dq.unsqueeze(2),
+                    )
             _sgf_shift_qk_deltas_kernel[(self.num_heads + self.num_kv_heads, 2)](
                 dq,
                 dk,
@@ -1904,27 +1930,21 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             ):
                 self.pool.flush_all_dirty_dec_slots()
 
-            meta_np = self.pool.dec_meta_cpu
             max_tail_plus1 = 0
             all_deltas_in_lut = True
+            flat_meta: list[int] = []
             for i, ((rid, _), ly) in enumerate(zip(active_reqs, layers, strict=True)):
                 b_i = ly.bridge_len
                 tail_i = b_i + w0
                 if tail_i + 1 > max_tail_plus1:
                     max_tail_plus1 = tail_i + 1
                 bounded_i = ly.total_tokens > (a0 + s)
-                t_start_i = (
-                    (a0 + s - tail_i) if bounded_i else max(a0, ly.total_tokens - tail_i)
-                )
+                t_start_i = (a0 + s - tail_i) if bounded_i else max(a0, ly.total_tokens - tail_i)
                 q_start_i = (a0 + s) if bounded_i else min(ly.total_tokens, a0 + s)
                 d_i = deltas[i]
                 if abs(d_i) >= lut_n:
                     all_deltas_in_lut = False
-                meta_np[i, 0] = tail_i
-                meta_np[i, 1] = t_start_i
-                meta_np[i, 2] = q_start_i
-                meta_np[i, 3] = ly.total_tokens
-                meta_np[i, 4] = d_i
+                flat_meta.extend((tail_i, t_start_i, q_start_i, ly.total_tokens, d_i))
 
                 owner = self.pool.dec_slot_owner[i]
                 if (
@@ -1968,9 +1988,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                         self.pool.dec_tail_pre_k[i, :, t_off : t_off + w0, :].copy_(
                             ly.window_k[:, :w0, :]
                         )
-                        dec_v[i, :, g_end + t_off : g_end + tail_i, :].copy_(
-                            ly.window_v[:, :w0, :]
-                        )
+                        dec_v[i, :, g_end + t_off : g_end + tail_i, :].copy_(ly.window_v[:, :w0, :])
                         self.pool.dec_tail_pos[i, t_off:tail_i].copy_(ly.window_pos[:w0])
                     else:
                         p1 = w0 - head
@@ -1986,12 +2004,8 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                         dec_v[i, :, g_end + t_off + p1 : g_end + tail_i, :].copy_(
                             ly.window_v[:, :head, :]
                         )
-                        self.pool.dec_tail_pos[i, t_off : t_off + p1].copy_(
-                            ly.window_pos[head:w0]
-                        )
-                        self.pool.dec_tail_pos[i, t_off + p1 : tail_i].copy_(
-                            ly.window_pos[:head]
-                        )
+                        self.pool.dec_tail_pos[i, t_off : t_off + p1].copy_(ly.window_pos[head:w0])
+                        self.pool.dec_tail_pos[i, t_off + p1 : tail_i].copy_(ly.window_pos[:head])
                     if rdim < self.head_size:
                         dec_k[i, :, g_end : g_end + tail_i, rdim:].copy_(
                             self.pool.dec_tail_pre_k[i, :, :tail_i, rdim:]
@@ -2006,7 +2020,8 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                         g_end,
                     )
 
-            self.pool.dec_meta_gpu[:bsz].copy_(meta_np[:bsz], non_blocking=True)
+            meta_cpu_t = torch.tensor(flat_meta, dtype=torch.int32).view(bsz, 5)
+            self.pool.dec_meta_gpu[:bsz].copy_(meta_cpu_t, non_blocking=True)
             if (
                 all_deltas_in_lut
                 and self.pool.device.type == "cuda"
@@ -2092,13 +2107,19 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 )
             lse_b = self.pool.lse_buf[:bsz, : self.num_heads]
             q_batch = q_use.unsqueeze(2)
+            out_view = out_buf[:bsz].unsqueeze(2)
             out_batch = sgf_triton_attention(
-                q_batch, dec_k, dec_v, dec_b, sm_scale=self.scale, out_lse=lse_b
+                q_batch,
+                dec_k,
+                dec_v,
+                dec_b,
+                sm_scale=self.scale,
+                out_lse=lse_b,
+                out=out_view,
             )
-            out_buf[:bsz].copy_(out_batch[:, :, 0, :])
-            self._update_monopoly_from_lse(
-                layers, q_use, dec_k, dec_b, lse_b, [g_off] * bsz
-            )
+            if out_batch.data_ptr() != out_view.data_ptr():
+                out_buf[:bsz].copy_(out_batch[:, :, 0, :])
+            self._update_monopoly_from_lse(layers, q_use, dec_k, dec_b, lse_b, [g_off] * bsz)
 
             b_max = cfg.bridge_size
             new_tail = b_max + w0
@@ -2161,9 +2182,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         q_use = self.pool.shift_rope_batch_deltas(query[:bsz], deltas)
         k_use = self.pool.shift_rope_batch_deltas(key[:bsz], deltas)
         self.pool.flush_all_dirty_dec_slots()
-        for i, ((rid, _), ly, k_len) in enumerate(
-            zip(active_reqs, layers, k_lens, strict=True)
-        ):
+        for i, ((rid, _), ly, k_len) in enumerate(zip(active_reqs, layers, k_lens, strict=True)):
             self.pool.dec_slot_owner[i] = None
             k_cur = k_use[i : i + 1].transpose(0, 1)
             v_cur = value[i : i + 1].transpose(0, 1)
@@ -2174,14 +2193,168 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         q_batch = q_use.unsqueeze(2)
         out_batch = sgf_triton_attention(q_batch, dec_k, dec_v, dec_b, sm_scale=self.scale)
         out_buf[:bsz].copy_(out_batch[:, :, 0, :])
-        self._update_monopoly_probe(
-            layers, q_batch, dec_k, dec_b, [ly.anchor_len for ly in layers]
-        )
+        self._update_monopoly_probe(layers, q_batch, dec_k, dec_b, [ly.anchor_len for ly in layers])
 
         for i, ly in enumerate(layers):
             self._ingest_single_layer(
                 ly, k_use[i : i + 1].transpose(0, 1), value[i : i + 1].transpose(0, 1)
             )
+
+    def _forward_batched_empty_prefills(
+        self,
+        req_ids_p: list[str],
+        q_len: int,
+        query_p: Tensor,
+        key_p: Tensor,
+        value_p: Tensor,
+        out_dst: Tensor,
+    ) -> None:
+        """Batch initial `Q > A + W` prefills across `P` empty requests in parallel."""
+        p_cnt = len(req_ids_p)
+        h_kv = self.num_kv_heads
+        h_tot = p_cnt * h_kv
+        a_target = self.pool.anchor_target
+        w_max = self.pool.sgf_config.window_size
+        b_max = self.pool.sgf_config.bridge_size
+
+        q_cat = query_p.view(p_cnt, q_len, self.num_heads, self.head_size).transpose(1, 2)
+        k_cat = key_p.view(p_cnt, q_len, h_kv, self.head_size).transpose(1, 2)
+        v_cat = value_p.view(p_cnt, q_len, h_kv, self.head_size).transpose(1, 2)
+
+        out_b = F.scaled_dot_product_attention(
+            q_cat,
+            k_cat,
+            v_cat,
+            is_causal=(q_len > 1),
+            scale=self.scale,
+            enable_gqa=True,
+        )
+        out_dst.copy_(out_b.transpose(1, 2).reshape(p_cnt * q_len, self.num_heads, self.head_size))
+
+        true_pos = (
+            self.pool.pos_arange_lut[:q_len]
+            if q_len <= self.pool.pos_arange_lut.shape[0]
+            else torch.arange(0, q_len, device=self.pool.device, dtype=torch.float32)
+        )
+        k_flat = k_cat.contiguous().view(h_tot, q_len, self.head_size)
+        v_flat = v_cat.contiguous().view(h_tot, q_len, self.head_size)
+        k_all_pre = self.pool.invert_rope_int_slice(k_flat, 0, q_len)
+
+        bf = self.pool.get_batch_prefill_field(p_cnt)
+        bf.reset(active_heads=h_tot)
+
+        n_gist_end = q_len - w_max
+        n_gist = n_gist_end - a_target
+        n_init = min(n_gist, self.pool.sgf_config.n_wells)
+        bf.bulk_init_wells(
+            k_all_pre[:, a_target : a_target + n_init, :],
+            v_flat[:, a_target : a_target + n_init, :],
+            true_pos[a_target : a_target + n_init],
+            active_heads=h_tot,
+        )
+        cur = a_target + n_init
+        while cur < n_gist_end:
+            end = min(cur + b_max, n_gist_end)
+            bf.absorb_tokens(
+                k_all_pre[:, cur:end, :],
+                v_flat[:, cur:end, :],
+                true_pos[cur:end],
+                active_heads=h_tot,
+            )
+            cur = end
+
+        for p_i, rid in enumerate(req_ids_p):
+            self.pool.flush_dirty_for_key(self.layer_idx, rid)
+            ly = self.pool.get_or_create(self.layer_idx, rid)
+            h0 = p_i * h_kv
+            h1 = h0 + h_kv
+            if a_target > 0:
+                ly.anchor_k[:, :a_target, :].copy_(k_all_pre[h0:h1, :a_target, :])
+                ly.anchor_v[:, :a_target, :].copy_(v_flat[h0:h1, :a_target, :])
+                ly.anchor_len = a_target
+            ly.kappa.copy_(bf.kappa[h0:h1])
+            ly.nu.copy_(bf.nu[h0:h1])
+            ly.mass.copy_(bf.mass[h0:h1])
+            ly.pos.copy_(bf.pos[h0:h1])
+            ly.attn_ema.zero_()
+            ly.monopoly_steps.zero_()
+            ly.topic_id.copy_(bf.topic_id[h0:h1])
+            ly.valid_mask.copy_(bf.valid_mask[h0:h1])
+            ly.codebook.copy_(bf.codebook[h0:h1])
+            ly.codebook_initialized.copy_(bf.codebook_initialized[h0:h1])
+            ly._free_idx_buf.copy_(bf._free_idx_buf[h0:h1])
+            ly._free_idx_valid = bf._free_idx_valid
+            ly._max_active_wells = bf._max_active_wells
+            ly.has_gist = True
+            ly.gist_version += 1
+
+            ly.window_k[:, :w_max, :].copy_(k_all_pre[h0:h1, n_gist_end:q_len, :])
+            ly.window_v[:, :w_max, :].copy_(v_flat[h0:h1, n_gist_end:q_len, :])
+            ly.window_pos[:w_max].copy_(true_pos[n_gist_end:q_len])
+            ly.window_len = w_max
+            ly.window_head = 0
+            ly.bridge_len = 0
+            ly.tail_is_post_rope = False
+            ly.total_tokens = q_len
+
+    def _dispatch_prefill_sequence(
+        self,
+        reqs: list[tuple[str, int]],
+        start_offset: int,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        out_buf: Tensor,
+    ) -> None:
+        """Dispatch `reqs`, batching contiguous same-length empty-layer bulk prefills."""
+        min_bulk_q = self.pool.anchor_target + self.pool.sgf_config.window_size
+        use_id_regime = self.pool.anchor_target == 0
+        idx = 0
+        n = len(reqs)
+        offset = start_offset
+        while idx < n:
+            rid, ql = reqs[idx]
+            can_bulk = (
+                ql > min_bulk_q
+                and (not use_id_regime or ql > self.pool.id_cap)
+                and self.pool.current_tokens(self.layer_idx, rid) == 0
+            )
+            if can_bulk:
+                run_end = idx + 1
+                while run_end < n:
+                    rid2, ql2 = reqs[run_end]
+                    if (
+                        ql2 == ql
+                        and self.pool.current_tokens(self.layer_idx, rid2) == 0
+                        and rid2 != rid
+                    ):
+                        run_end += 1
+                    else:
+                        break
+                p_cnt = run_end - idx
+                if p_cnt >= 2:
+                    span = p_cnt * ql
+                    self._forward_batched_empty_prefills(
+                        [r for r, _ in reqs[idx:run_end]],
+                        ql,
+                        query[offset : offset + span],
+                        key[offset : offset + span],
+                        value[offset : offset + span],
+                        out_buf[offset : offset + span],
+                    )
+                    offset += span
+                    idx = run_end
+                    continue
+            out_buf[offset : offset + ql].copy_(
+                self.forward_single_request(
+                    rid,
+                    query[offset : offset + ql],
+                    key[offset : offset + ql],
+                    value[offset : offset + ql],
+                )
+            )
+            offset += ql
+            idx += 1
 
     def forward(
         self,
@@ -2268,29 +2441,12 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                     value[:n_lead_dec],
                     out_buf[:n_lead_dec],
                 )
-                offset = n_lead_dec
-                for req_id, q_len in active_reqs[n_lead_dec:]:
-                    q_slice = query[offset : offset + q_len]
-                    k_slice = key[offset : offset + q_len]
-                    v_slice = value[offset : offset + q_len]
-                    out_buf[offset : offset + q_len].copy_(
-                        self.forward_single_request(req_id, q_slice, k_slice, v_slice)
-                    )
-                    offset += q_len
+                self._dispatch_prefill_sequence(
+                    active_reqs[n_lead_dec:], n_lead_dec, query, key, value, out_buf
+                )
                 return out_buf
 
-        offset = 0
-        for req_id, q_len in zip(req_ids, query_lens, strict=True):
-            if q_len <= 0:
-                continue
-            q_slice = query[offset : offset + q_len]
-            k_slice = key[offset : offset + q_len]
-            v_slice = value[offset : offset + q_len]
-            out_buf[offset : offset + q_len].copy_(
-                self.forward_single_request(req_id, q_slice, k_slice, v_slice)
-            )
-            offset += q_len
-
+        self._dispatch_prefill_sequence(active_reqs, 0, query, key, value, out_buf)
         return out_buf
 
 
