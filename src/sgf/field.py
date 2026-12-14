@@ -179,7 +179,12 @@ class SGFFieldLayer:
         self.window_pos: Tensor = torch.zeros((w_max,), dtype=torch.float32, device=device)
         self.window_token_ids: Tensor = torch.full((w_max,), -1, dtype=torch.long, device=device)
         self.window_len: int = 0
+        self.window_head: int = 0
 
+        self.has_gist: bool = False
+        self._max_active_wells: int = 0
+        self.gist_version: int = 0
+        self.tail_is_post_rope: bool = True
         self.total_tokens: int = 0
 
     def resident_bytes(self) -> int:
@@ -323,8 +328,14 @@ class SGFFieldLayer:
         self.topic_id.scatter_(dim=1, index=dest_idx, src=topics)
         self.valid_mask.scatter_(dim=1, index=dest_idx, src=keep_mask)
 
-        # 4. Merge back down to N_wells using bounded zero-sync disjoint batches
-        self._merge_to_budget(max_merges_needed=m)
+        # 4. Merge back down to N_wells only when upper-bound active count exceeds N_wells
+        self._max_active_wells += m
+        if self._max_active_wells > self.config.n_wells:
+            excess_upper = self._max_active_wells - self.config.n_wells
+            self._merge_to_budget(max_merges_needed=excess_upper)
+            self._max_active_wells = self.config.n_wells
+        self.has_gist = True
+        self.gist_version += 1
 
     def _merge_to_budget(self, max_merges_needed: int) -> None:
         """Reduce active wells per head to <= N_wells with zero host-device syncs."""

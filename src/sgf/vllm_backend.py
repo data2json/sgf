@@ -19,7 +19,7 @@ from torch import Tensor
 
 from sgf.config import SGFConfig
 from sgf.field import SGFFieldLayer
-from sgf.rope import apply_rope_pos, invert_rope_pos
+from sgf.rope import _rotate_half, apply_rope_pos, invert_rope_pos
 from sgf.triton_attn import sgf_triton_attention
 
 try:
@@ -58,7 +58,122 @@ class SGFSessionPool:
         self.device = torch.device(device)
         self.dtype = dtype
         self.inv_freq = inv_freq.to(device=self.device, dtype=torch.float32)
+        self.rotary_dim = int(self.inv_freq.shape[0] * 2)
+        # Precomputed integer-position cos/sin LUT for fast bounded-frame RoPE
+        lut_len = max(4096, self.sgf_config.frame_span + self.sgf_config.max_anchor_size + 2048)
+        pos_f64 = torch.arange(lut_len, device=self.device, dtype=torch.float64)
+        angles = pos_f64.unsqueeze(-1) * self.inv_freq.to(dtype=torch.float64)
+        emb = torch.cat((angles, angles), dim=-1)
+        self.cos_lut: Tensor = torch.cos(emb).to(dtype=torch.float32)
+        self.sin_lut: Tensor = torch.sin(emb).to(dtype=torch.float32)
+        self.pos_arange_lut: Tensor = torch.arange(
+            16384, device=self.device, dtype=torch.float32
+        )
+        # Pre-allocated reusable read scratch buffers (zero torch.cat / torch.zeros per step)
+        scratch_cap = (
+            self.sgf_config.max_anchor_size
+            + self.sgf_config.well_capacity
+            + self.sgf_config.recalled_max
+            + self.sgf_config.bridge_size
+            + self.sgf_config.window_size
+            + 2048
+        )
+        self.read_k_buf: Tensor = torch.empty(
+            (1, num_kv_heads, scratch_cap, head_dim), dtype=dtype, device=self.device
+        )
+        self.read_v_buf: Tensor = torch.empty(
+            (1, num_kv_heads, scratch_cap, head_dim), dtype=dtype, device=self.device
+        )
+        self.read_bias_buf: Tensor = torch.zeros(
+            (1, num_kv_heads, scratch_cap), dtype=torch.float32, device=self.device
+        )
+        # Batched decode scratch buffers (grown on demand for B > 1 decode batches)
+        self.dec_k_buf: Tensor = torch.empty(
+            (16, num_kv_heads, 1280, head_dim), dtype=dtype, device=self.device
+        )
+        self.dec_v_buf: Tensor = torch.empty(
+            (16, num_kv_heads, 1280, head_dim), dtype=dtype, device=self.device
+        )
+        self.dec_bias_buf: Tensor = torch.full(
+            (16, num_kv_heads, 1280), float("-inf"), dtype=torch.float32, device=self.device
+        )
         self._layers: dict[tuple[int, str], SGFFieldLayer] = {}
+        # Cached identity-regime gist RoPE + bias keyed by (layer_idx, req_id) -> (version, k, b)
+        self._gist_cache: dict[tuple[int, str], tuple[int, Tensor, Tensor]] = {}
+        # Fast contiguous identity-regime slot pool (L <= A + S, recalled == 0):
+        # Maps (layer_idx, req_id) -> slot_idx in id_k_buf / id_v_buf / id_bias_buf
+        id_cap = self.sgf_config.frame_span + self.sgf_config.max_anchor_size
+        self.id_cap: int = id_cap
+        self.id_k_buf: Tensor = torch.empty(
+            (16, num_kv_heads, id_cap, head_dim), dtype=dtype, device=self.device
+        )
+        self.id_v_buf: Tensor = torch.empty(
+            (16, num_kv_heads, id_cap, head_dim), dtype=dtype, device=self.device
+        )
+        self.id_bias_buf: Tensor = torch.full(
+            (16, num_kv_heads, id_cap), float("-inf"), dtype=torch.float32, device=self.device
+        )
+        self.id_slot_map: dict[tuple[int, str], int] = {}
+        self.id_slot_len: dict[tuple[int, str], int] = {}
+        self._next_id_slot: int = 0
+        self.max_id_slots: int = 16
+
+    def get_id_slot(self, layer_idx: int, req_id: str) -> int | None:
+        key = (layer_idx, req_id)
+        slot = self.id_slot_map.get(key)
+        if slot is not None:
+            return slot
+        if self._next_id_slot >= self.max_id_slots:
+            return None
+        slot = self._next_id_slot
+        self._next_id_slot += 1
+        self.id_slot_map[key] = slot
+        self.id_slot_len[key] = 0
+        self.id_bias_buf[slot].fill_(float("-inf"))
+        return slot
+
+    def apply_rope_inplace_int(self, buf: Tensor, start: int, length: int) -> None:
+        """Apply forward RoPE in-place on `buf[..., :rotary_dim]` for `[start..start+length-1]`."""
+        end = start + length
+        rdim = self.rotary_dim
+        if end > self.cos_lut.shape[0]:
+            pos = torch.arange(start, end, device=self.device, dtype=torch.float32)
+            buf.copy_(apply_rope_pos(buf, pos, self.inv_freq))
+            return
+        cos = self.cos_lut[start:end].unsqueeze(0)
+        sin = self.sin_lut[start:end].unsqueeze(0)
+        x_rot = buf[..., :rdim].float()
+        buf[..., :rdim].copy_((x_rot * cos + _rotate_half(x_rot) * sin).to(dtype=buf.dtype))
+
+    def apply_rope_int_slice(self, x: Tensor, start: int, length: int) -> Tensor:
+        """Fast forward RoPE for contiguous integer positions `[start .. start + length - 1]`."""
+        end = start + length
+        if end > self.cos_lut.shape[0]:
+            pos = torch.arange(start, end, device=self.device, dtype=torch.float32)
+            return apply_rope_pos(x, pos, self.inv_freq)
+        rdim = self.rotary_dim
+        cos = self.cos_lut[start:end].unsqueeze(0)
+        sin = self.sin_lut[start:end].unsqueeze(0)
+        x_rot = x[..., :rdim].float()
+        rotated = (x_rot * cos + _rotate_half(x_rot) * sin).to(dtype=x.dtype)
+        if rdim == x.shape[-1]:
+            return rotated
+        return torch.cat((rotated, x[..., rdim:]), dim=-1)
+
+    def invert_rope_int_slice(self, x: Tensor, start: int, length: int) -> Tensor:
+        """Fast inverse RoPE for contiguous integer positions `[start .. start + length - 1]`."""
+        end = start + length
+        if end > self.cos_lut.shape[0]:
+            pos = torch.arange(start, end, device=self.device, dtype=torch.float32)
+            return invert_rope_pos(x, pos, self.inv_freq)
+        rdim = self.rotary_dim
+        cos = self.cos_lut[start:end].unsqueeze(0)
+        sin = self.sin_lut[start:end].unsqueeze(0)
+        x_rot = x[..., :rdim].float()
+        unrotated = (x_rot * cos - _rotate_half(x_rot) * sin).to(dtype=x.dtype)
+        if rdim == x.shape[-1]:
+            return unrotated
+        return torch.cat((unrotated, x[..., rdim:]), dim=-1)
 
     def get_or_create(self, layer_idx: int, req_id: str) -> SGFFieldLayer:
         key = (layer_idx, req_id)
@@ -74,11 +189,24 @@ class SGFSessionPool:
             self._layers[key] = layer
         return layer
 
+    def reset_slot(self, layer_idx: int, req_id: str) -> None:
+        """Reset per-slot state when a new request starts prefilling from position 0."""
+        key = (layer_idx, req_id)
+        self._layers.pop(key, None)
+        self._gist_cache.pop(key, None)
+        if key in self.id_slot_map:
+            self.id_slot_len[key] = 0
+            self.id_bias_buf[self.id_slot_map[key]].fill_(float("-inf"))
     def release_request(self, req_id: str) -> None:
         """Free all `SGFFieldLayer` slots owned by a finished request."""
         to_del = [k for k in self._layers if k[1] == req_id]
         for k in to_del:
             del self._layers[k]
+            self._gist_cache.pop(k, None)
+        id_del = [k for k in self.id_slot_map if k[1] == req_id]
+        for k in id_del:
+            del self.id_slot_map[k]
+            self.id_slot_len.pop(k, None)
 
     def total_resident_bytes(self) -> int:
         return sum(layer.resident_bytes() for layer in self._layers.values())
@@ -131,16 +259,19 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 dtype=torch.bfloat16,
             )
 
-    def _assemble_kv_and_bias(
+    def _fill_kv_and_bias_into(
         self,
+        req_id: str,
         layer: SGFFieldLayer,
         k_cur_post: Tensor,
         v_cur: Tensor,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Assemble `[1, H_kv, K_total, D_h]` KV tensors and compact `[1, H_kv, K_total]` bias."""
+        k_dst: Tensor,
+        v_dst: Tensor,
+        b_dst: Tensor,
+    ) -> int:
+        """Fill `[H_kv, K_total, D_h]` KV and `[H_kv, K_total]` bias into pre-allocated slices."""
         cfg = self.pool.sgf_config
         inv_freq = self.pool.inv_freq
-        dev = self.pool.device
 
         a = layer.anchor_len
         r = layer.recalled_len
@@ -149,58 +280,275 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         q_len = k_cur_post.shape[1]
         s = cfg.frame_span
         bounded = (layer.total_tokens + r) > (a + s)
-        tail_start = float(a + s - (r + b + w))
-
-        k_parts: list[Tensor] = []
-        v_parts: list[Tensor] = []
-        bias_parts: list[Tensor] = []
+        tail_start_i = a + s - (r + b + w)
+        off = 0
 
         if a > 0:
-            a_pos = torch.arange(a, device=dev, dtype=torch.float32)
-            k_parts.append(apply_rope_pos(layer.anchor_k[:, :a, :], a_pos, inv_freq))
-            v_parts.append(layer.anchor_v[:, :a, :])
-            bias_parts.append(torch.zeros((self.num_kv_heads, a), device=dev, dtype=torch.float32))
+            k_dst[:, off : off + a, :].copy_(layer.anchor_k[:, :a, :])
+            self.pool.apply_rope_inplace_int(k_dst[:, off : off + a, :], 0, a)
+            v_dst[:, off : off + a, :].copy_(layer.anchor_v[:, :a, :])
+            b_dst[:, off : off + a].zero_()
+            off += a
 
-        gist_pos = layer.get_gist_frame_positions()
-        k_parts.append(apply_rope_pos(layer.kappa, gist_pos, inv_freq))
-        v_parts.append(layer.nu)
-        bias_parts.append(layer.get_gist_logit_bias())
+        if layer.has_gist:
+            c = cfg.well_capacity
+            cache_key = (self.layer_idx, req_id)
+            cached = self.pool._gist_cache.get(cache_key)
+            if not bounded and cached is not None and cached[0] == layer.gist_version:
+                k_dst[:, off : off + c, :].copy_(cached[1])
+                b_dst[:, off : off + c].copy_(cached[2])
+            else:
+                gist_pos = layer.get_gist_frame_positions()
+                k_gist_rot = apply_rope_pos(layer.kappa, gist_pos, inv_freq)
+                b_gist = layer.get_gist_logit_bias()
+                k_dst[:, off : off + c, :].copy_(k_gist_rot)
+                b_dst[:, off : off + c].copy_(b_gist)
+                if not bounded:
+                    self.pool._gist_cache[cache_key] = (layer.gist_version, k_gist_rot, b_gist)
+            v_dst[:, off : off + c, :].copy_(layer.nu)
+            off += c
 
+        tail_off = off
         if r > 0:
-            r_start = tail_start if bounded else float(max(a, layer.total_tokens - b - w))
-            r_pos = torch.arange(r, device=dev, dtype=torch.float32) + r_start
-            k_parts.append(apply_rope_pos(layer.recalled_k[:, :r, :], r_pos, inv_freq))
-            v_parts.append(layer.recalled_v[:, :r, :])
-            bias_parts.append(torch.zeros((self.num_kv_heads, r), device=dev, dtype=torch.float32))
-
+            k_dst[:, off : off + r, :].copy_(layer.recalled_k[:, :r, :])
+            v_dst[:, off : off + r, :].copy_(layer.recalled_v[:, :r, :])
+            off += r
         if b > 0:
-            b_pos = (
-                torch.arange(b, device=dev, dtype=torch.float32) + (tail_start + r)
-                if bounded
-                else layer.bridge_pos[:b] + float(r)
-            )
-            k_parts.append(apply_rope_pos(layer.bridge_k[:, :b, :], b_pos, inv_freq))
-            v_parts.append(layer.bridge_v[:, :b, :])
-            bias_parts.append(torch.zeros((self.num_kv_heads, b), device=dev, dtype=torch.float32))
-
+            k_dst[:, off : off + b, :].copy_(layer.bridge_k[:, :b, :])
+            v_dst[:, off : off + b, :].copy_(layer.bridge_v[:, :b, :])
+            off += b
         if w > 0:
-            w_pos = (
-                torch.arange(w, device=dev, dtype=torch.float32) + (tail_start + r + b)
-                if bounded
-                else layer.window_pos[:w] + float(r)
+            head = layer.window_head
+            if head == 0 or w < cfg.window_size:
+                k_dst[:, off : off + w, :].copy_(layer.window_k[:, :w, :])
+                v_dst[:, off : off + w, :].copy_(layer.window_v[:, :w, :])
+            else:
+                p1 = w - head
+                k_dst[:, off : off + p1, :].copy_(layer.window_k[:, head:w, :])
+                k_dst[:, off + p1 : off + w, :].copy_(layer.window_k[:, :head, :])
+                v_dst[:, off : off + p1, :].copy_(layer.window_v[:, head:w, :])
+                v_dst[:, off + p1 : off + w, :].copy_(layer.window_v[:, :head, :])
+            off += w
+
+        tail_len = off - tail_off
+        if tail_len > 0:
+            if not (layer.tail_is_post_rope and not bounded and r == 0):
+                if layer.tail_is_post_rope:
+                    if w > 0 and layer.window_head != 0:
+                        head = layer.window_head
+                        layer.window_k[:, :w, :].copy_(
+                            torch.cat(
+                                (layer.window_k[:, head:w, :], layer.window_k[:, :head, :]),
+                                dim=1,
+                            )
+                        )
+                        layer.window_v[:, :w, :].copy_(
+                            torch.cat(
+                                (layer.window_v[:, head:w, :], layer.window_v[:, :head, :]),
+                                dim=1,
+                            )
+                        )
+                        layer.window_pos[:w].copy_(
+                            torch.cat((layer.window_pos[head:w], layer.window_pos[:head]), dim=0)
+                        )
+                        layer.window_head = 0
+                    if b > 0:
+                        b_start_old = max(0, layer.total_tokens - b - w)
+                        layer.bridge_k[:, :b, :].copy_(
+                            self.pool.invert_rope_int_slice(
+                                layer.bridge_k[:, :b, :], b_start_old, b
+                            )
+                        )
+                        k_dst[:, tail_off + r : tail_off + r + b, :].copy_(
+                            layer.bridge_k[:, :b, :]
+                        )
+                    if w > 0:
+                        w_start_old = max(0, layer.total_tokens - w)
+                        layer.window_k[:, :w, :].copy_(
+                            self.pool.invert_rope_int_slice(
+                                layer.window_k[:, :w, :], w_start_old, w
+                            )
+                        )
+                        k_dst[:, tail_off + r + b : off, :].copy_(layer.window_k[:, :w, :])
+                    layer.tail_is_post_rope = False
+                t_start = tail_start_i if bounded else max(a, layer.total_tokens - b - w)
+                self.pool.apply_rope_inplace_int(k_dst[:, tail_off:off, :], t_start, tail_len)
+            b_dst[:, tail_off:off].zero_()
+
+        k_dst[:, off : off + q_len, :].copy_(k_cur_post)
+        v_dst[:, off : off + q_len, :].copy_(v_cur)
+        b_dst[:, off : off + q_len].zero_()
+        return off + q_len
+
+    def _assemble_kv_and_bias(
+        self,
+        req_id: str,
+        layer: SGFFieldLayer,
+        k_cur_post: Tensor,
+        v_cur: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Assemble `[1, H_kv, K_total, D_h]` KV tensors and compact `[1, H_kv, K_total]` bias."""
+        cfg = self.pool.sgf_config
+        total_k = (
+            layer.anchor_len
+            + (cfg.well_capacity if layer.has_gist else 0)
+            + layer.recalled_len
+            + layer.bridge_len
+            + layer.window_len
+            + k_cur_post.shape[1]
+        )
+        if total_k > self.pool.read_k_buf.shape[2]:
+            new_cap = max(total_k, self.pool.read_k_buf.shape[2] * 2)
+            self.pool.read_k_buf = torch.empty(
+                (1, self.num_kv_heads, new_cap, self.head_size),
+                dtype=self.pool.dtype,
+                device=self.pool.device,
             )
-            k_parts.append(apply_rope_pos(layer.window_k[:, :w, :], w_pos, inv_freq))
-            v_parts.append(layer.window_v[:, :w, :])
-            bias_parts.append(torch.zeros((self.num_kv_heads, w), device=dev, dtype=torch.float32))
+            self.pool.read_v_buf = torch.empty(
+                (1, self.num_kv_heads, new_cap, self.head_size),
+                dtype=self.pool.dtype,
+                device=self.pool.device,
+            )
+            self.pool.read_bias_buf = torch.zeros(
+                (1, self.num_kv_heads, new_cap),
+                dtype=torch.float32,
+                device=self.pool.device,
+            )
 
-        k_parts.append(k_cur_post)
-        v_parts.append(v_cur)
-        bias_parts.append(torch.zeros((self.num_kv_heads, q_len), device=dev, dtype=torch.float32))
+        self._fill_kv_and_bias_into(
+            req_id,
+            layer,
+            k_cur_post,
+            v_cur,
+            self.pool.read_k_buf[0],
+            self.pool.read_v_buf[0],
+            self.pool.read_bias_buf[0],
+        )
+        return (
+            self.pool.read_k_buf[:, :, :total_k, :],
+            self.pool.read_v_buf[:, :, :total_k, :],
+            self.pool.read_bias_buf[:, :, :total_k],
+        )
 
-        k_all = torch.cat(k_parts, dim=1).unsqueeze(0)
-        v_all = torch.cat(v_parts, dim=1).unsqueeze(0)
-        bias_all = torch.cat(bias_parts, dim=1).unsqueeze(0)
-        return k_all, v_all, bias_all
+    def _ingest_single_layer(
+        self,
+        layer: SGFFieldLayer,
+        k_cur: Tensor,
+        v_cur: Tensor,
+    ) -> None:
+        """Ingest `k_cur, v_cur` (`[H_kv, Q, D_h]`) into `window -> bridge -> gist`."""
+        q_len = k_cur.shape[1]
+        if layer.tail_is_post_rope:
+            k_store = k_cur
+        else:
+            q_start = min(layer.total_tokens + layer.recalled_len, self.pool.sgf_config.frame_span)
+            k_store = self.pool.invert_rope_int_slice(k_cur, q_start, q_len)
+
+        t_end = layer.total_tokens + q_len
+        if t_end <= self.pool.pos_arange_lut.shape[0]:
+            true_pos = self.pool.pos_arange_lut[layer.total_tokens : t_end]
+        else:
+            true_pos = torch.arange(
+                layer.total_tokens, t_end, device=self.pool.device, dtype=torch.float32
+            )
+
+        w_max = self.pool.sgf_config.window_size
+        b_max = self.pool.sgf_config.bridge_size
+        cursor = 0
+        while cursor < q_len:
+            rem = q_len - cursor
+            space_w = w_max - layer.window_len
+            if space_w > 0:
+                take = min(space_w, rem)
+                w_end = layer.window_len + take
+                layer.window_k[:, layer.window_len : w_end, :].copy_(
+                    k_store[:, cursor : cursor + take, :]
+                )
+                layer.window_v[:, layer.window_len : w_end, :].copy_(
+                    v_cur[:, cursor : cursor + take, :]
+                )
+                layer.window_pos[layer.window_len : w_end].copy_(true_pos[cursor : cursor + take])
+                layer.window_len = w_end
+                cursor += take
+            else:
+                space_b = b_max - layer.bridge_len
+                if space_b == 0:
+                    self._flush_bridge_layer(layer)
+                    space_b = b_max
+                shift = min(rem, space_b, w_max)
+                head = layer.window_head
+                b_end = layer.bridge_len + shift
+
+                if head + shift <= w_max:
+                    layer.bridge_k[:, layer.bridge_len : b_end, :].copy_(
+                        layer.window_k[:, head : head + shift, :]
+                    )
+                    layer.bridge_v[:, layer.bridge_len : b_end, :].copy_(
+                        layer.window_v[:, head : head + shift, :]
+                    )
+                    layer.bridge_pos[layer.bridge_len : b_end].copy_(
+                        layer.window_pos[head : head + shift]
+                    )
+                    layer.window_k[:, head : head + shift, :].copy_(
+                        k_store[:, cursor : cursor + shift, :]
+                    )
+                    layer.window_v[:, head : head + shift, :].copy_(
+                        v_cur[:, cursor : cursor + shift, :]
+                    )
+                    layer.window_pos[head : head + shift].copy_(
+                        true_pos[cursor : cursor + shift]
+                    )
+                    layer.window_head = (head + shift) % w_max
+                else:
+                    p1 = w_max - head
+                    p2 = shift - p1
+                    layer.bridge_k[:, layer.bridge_len : layer.bridge_len + p1, :].copy_(
+                        layer.window_k[:, head:w_max, :]
+                    )
+                    layer.bridge_k[:, layer.bridge_len + p1 : b_end, :].copy_(
+                        layer.window_k[:, :p2, :]
+                    )
+                    layer.bridge_v[:, layer.bridge_len : layer.bridge_len + p1, :].copy_(
+                        layer.window_v[:, head:w_max, :]
+                    )
+                    layer.bridge_v[:, layer.bridge_len + p1 : b_end, :].copy_(
+                        layer.window_v[:, :p2, :]
+                    )
+                    layer.bridge_pos[layer.bridge_len : layer.bridge_len + p1].copy_(
+                        layer.window_pos[head:w_max]
+                    )
+                    layer.bridge_pos[layer.bridge_len + p1 : b_end].copy_(
+                        layer.window_pos[:p2]
+                    )
+                    layer.window_k[:, head:w_max, :].copy_(k_store[:, cursor : cursor + p1, :])
+                    layer.window_k[:, :p2, :].copy_(k_store[:, cursor + p1 : cursor + shift, :])
+                    layer.window_v[:, head:w_max, :].copy_(v_cur[:, cursor : cursor + p1, :])
+                    layer.window_v[:, :p2, :].copy_(v_cur[:, cursor + p1 : cursor + shift, :])
+                    layer.window_pos[head:w_max].copy_(true_pos[cursor : cursor + p1])
+                    layer.window_pos[:p2].copy_(true_pos[cursor + p1 : cursor + shift])
+                    layer.window_head = p2
+
+                layer.bridge_len = b_end
+                cursor += shift
+
+                if layer.bridge_len >= b_max:
+                    self._flush_bridge_layer(layer)
+
+        layer.total_tokens += q_len
+
+    def _promote_id_slot_to_field(self, req_id: str) -> SGFFieldLayer:
+        """Promote a request from the fast identity-regime slot buffer into `SGFFieldLayer`."""
+        key = (self.layer_idx, req_id)
+        layer = self.pool.get_or_create(self.layer_idx, req_id)
+        slot = self.pool.id_slot_map.pop(key, None)
+        cur_len = self.pool.id_slot_len.pop(key, 0)
+        if slot is not None and cur_len > 0:
+            self._ingest_single_layer(
+                layer,
+                self.pool.id_k_buf[slot, :, :cur_len, :],
+                self.pool.id_v_buf[slot, :, :cur_len, :],
+            )
+        return layer
 
     def forward_single_request(
         self,
@@ -220,75 +568,64 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         Returns:
             `out`: `[Q, H_q, D_h]` attention output.
         """
-        layer = self.pool.get_or_create(self.layer_idx, req_id)
+        key_id = (self.layer_idx, req_id)
         q_len = query.shape[0]
+        # Fast contiguous identity-regime path while L <= A + S and not yet promoted to field
+        if key_id not in self.pool._layers:
+            cur_len = self.pool.id_slot_len.get(key_id, 0)
+            slot = (
+                self.pool.get_id_slot(self.layer_idx, req_id)
+                if cur_len + q_len <= self.pool.id_cap
+                else None
+            )
+            if slot is not None:
+                k_cur = key.transpose(0, 1)
+                v_cur = value.transpose(0, 1)
+                new_len = cur_len + q_len
+                self.pool.id_k_buf[slot, :, cur_len:new_len, :].copy_(k_cur)
+                self.pool.id_v_buf[slot, :, cur_len:new_len, :].copy_(v_cur)
+                self.pool.id_bias_buf[slot, :, cur_len:new_len].zero_()
+                self.pool.id_slot_len[key_id] = new_len
+                q_b = query.transpose(0, 1).unsqueeze(0)
+                out_b = sgf_triton_attention(
+                    q_b,
+                    self.pool.id_k_buf[slot : slot + 1, :, :new_len, :],
+                    self.pool.id_v_buf[slot : slot + 1, :, :new_len, :],
+                    self.pool.id_bias_buf[slot : slot + 1, :, :new_len],
+                    sm_scale=self.scale,
+                )
+                return out_b[0].transpose(0, 1)
+            layer = self._promote_id_slot_to_field(req_id)
+        else:
+            layer = self.pool.get_or_create(self.layer_idx, req_id)
+
         q_b = query.transpose(0, 1).unsqueeze(0)  # [1, H_q, Q, D_h]
         k_cur = key.transpose(0, 1)  # [H_kv, Q, D_h]
         v_cur = value.transpose(0, 1)
 
-        k_all, v_all, slot_bias = self._assemble_kv_and_bias(layer, k_cur, v_cur)
+        k_all, v_all, slot_bias = self._assemble_kv_and_bias(req_id, layer, k_cur, v_cur)
         out_b = sgf_triton_attention(q_b, k_all, v_all, slot_bias, sm_scale=self.scale)
-
-        # De-rotate incoming keys and ingest into window -> bridge -> gist
-        q_start = min(layer.total_tokens + layer.recalled_len, self.pool.sgf_config.frame_span)
-        q_pos = torch.arange(
-            q_start, q_start + q_len, device=self.pool.device, dtype=torch.float32
-        )
-        k_pre = invert_rope_pos(k_cur, q_pos, self.pool.inv_freq)
-        true_pos = torch.arange(
-            layer.total_tokens,
-            layer.total_tokens + q_len,
-            device=self.pool.device,
-            dtype=torch.float32,
-        )
-
-        # Ingest into window -> bridge -> gist (only merges once per B=64 tokens)
-        w_max = self.pool.sgf_config.window_size
-        b_max = self.pool.sgf_config.bridge_size
-        cursor = 0
-        while cursor < q_len:
-            rem = q_len - cursor
-            space_w = w_max - layer.window_len
-            if space_w > 0:
-                take = min(space_w, rem)
-                w_end = layer.window_len + take
-                layer.window_k[:, layer.window_len : w_end, :].copy_(
-                    k_pre[:, cursor : cursor + take, :]
-                )
-                layer.window_v[:, layer.window_len : w_end, :].copy_(
-                    v_cur[:, cursor : cursor + take, :]
-                )
-                layer.window_pos[layer.window_len : w_end].copy_(true_pos[cursor : cursor + take])
-                layer.window_len = w_end
-                cursor += take
-            else:
-                space_b = b_max - layer.bridge_len
-                if space_b == 0:
-                    layer.flush_bridge()
-                    space_b = b_max
-                shift = min(rem, space_b, w_max)
-                b_end = layer.bridge_len + shift
-                layer.bridge_k[:, layer.bridge_len : b_end, :].copy_(layer.window_k[:, :shift, :])
-                layer.bridge_v[:, layer.bridge_len : b_end, :].copy_(layer.window_v[:, :shift, :])
-                layer.bridge_pos[layer.bridge_len : b_end].copy_(layer.window_pos[:shift])
-                layer.bridge_len = b_end
-
-                keep = w_max - shift
-                if keep > 0:
-                    layer.window_k[:, :keep, :].copy_(layer.window_k[:, shift:w_max, :].clone())
-                    layer.window_v[:, :keep, :].copy_(layer.window_v[:, shift:w_max, :].clone())
-                    layer.window_pos[:keep].copy_(layer.window_pos[shift:w_max].clone())
-                layer.window_k[:, keep:w_max, :].copy_(k_pre[:, cursor : cursor + shift, :])
-                layer.window_v[:, keep:w_max, :].copy_(v_cur[:, cursor : cursor + shift, :])
-                layer.window_pos[keep:w_max].copy_(true_pos[cursor : cursor + shift])
-                cursor += shift
-
-                if layer.bridge_len >= b_max:
-                    layer.flush_bridge()
-
-        layer.total_tokens += q_len
-
+        self._ingest_single_layer(layer, k_cur, v_cur)
         return out_b[0].transpose(0, 1)  # [Q, H_q, D_h]
+
+    def _flush_bridge_layer(self, layer: SGFFieldLayer) -> None:
+        """Flush bridge into gist wells, lazily de-rotating if stored post-RoPE."""
+        b = layer.bridge_len
+        if b == 0:
+            return
+        if layer.tail_is_post_rope:
+            k_pre_b = invert_rope_pos(
+                layer.bridge_k[:, :b, :], layer.bridge_pos[:b], self.pool.inv_freq
+            )
+            layer.absorb_tokens(
+                k_pre_b,
+                layer.bridge_v[:, :b, :],
+                layer.bridge_pos[:b],
+                layer.bridge_token_ids[:b],
+            )
+            layer.bridge_len = 0
+        else:
+            layer.flush_bridge()
 
     def forward(
         self,
@@ -313,16 +650,114 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             req_ids: list[str] = attn_metadata.req_ids
             query_lens: list[int] = attn_metadata.query_lens
         elif hasattr(attn_metadata, "query_start_loc"):
-            # Standard vLLM V1 TritonAttentionMetadata: derive per-request query lengths
-            q_loc = attn_metadata.query_start_loc
-            n_reqs = int(q_loc.numel()) - 1
-            query_lens = [int((q_loc[i + 1] - q_loc[i]).item()) for i in range(n_reqs)]
+            # Standard vLLM V1 TritonAttentionMetadata: single-sync tolist()
+            loc_list: list[int] = attn_metadata.query_start_loc.tolist()
+            n_reqs = len(loc_list) - 1
+            query_lens = [loc_list[i + 1] - loc_list[i] for i in range(n_reqs)]
             req_ids = [f"vllm_slot_{i}" for i in range(n_reqs)]
+            if hasattr(attn_metadata, "seq_lens") and attn_metadata.seq_lens is not None:
+                seq_lens_list: list[int] = attn_metadata.seq_lens.tolist()
+                for i, (rid, ql) in enumerate(zip(req_ids, query_lens, strict=True)):
+                    if i < len(seq_lens_list) and ql > 0 and seq_lens_list[i] == ql:
+                        self.pool.reset_slot(self.layer_idx, rid)
         else:
             req_ids = ["default"]
             query_lens = [int(query.shape[0])]
 
-        outs: list[Tensor] = []
+        out_buf = output if output is not None else torch.empty_like(query)
+
+        # Fast batched Triton decode when all active requests in the batch have q_len == 1
+        active_reqs = [(rid, ql) for rid, ql in zip(req_ids, query_lens, strict=True) if ql > 0]
+        if len(active_reqs) > 1 and all(ql == 1 for _, ql in active_reqs):
+            bsz = len(active_reqs)
+            # Ultra-fast zero-copy batched identity-regime path (all reqs in id_slot_map)
+            keys = [(self.layer_idx, rid) for rid, _ in active_reqs]
+            if bsz <= self.pool.max_id_slots and all(
+                (k not in self.pool._layers)
+                and (self.pool.id_slot_len.get(k, 0) + 1 <= self.pool.id_cap)
+                for k in keys
+            ):
+                raw_slots = [self.pool.get_id_slot(self.layer_idx, rid) for rid, _ in active_reqs]
+                if all(s is not None for s in raw_slots):
+                    slots = [int(s) for s in raw_slots if s is not None]
+                    lens = [self.pool.id_slot_len[k] for k in keys]
+                    # Fast vectorized path when slots are contiguous [0..bsz-1] and equal length
+                    if slots == list(range(bsz)) and len(set(lens)) == 1:
+                        t = lens[0]
+                        new_t = t + 1
+                        self.pool.id_k_buf[:bsz, :, t, :].copy_(key[:bsz])
+                        self.pool.id_v_buf[:bsz, :, t, :].copy_(value[:bsz])
+                        self.pool.id_bias_buf[:bsz, :, t].zero_()
+                        for k in keys:
+                            self.pool.id_slot_len[k] = new_t
+                        q_batch = query[:bsz].unsqueeze(2)  # [B, H_q, 1, D_h]
+                        out_batch = sgf_triton_attention(
+                            q_batch,
+                            self.pool.id_k_buf[:bsz, :, :new_t, :],
+                            self.pool.id_v_buf[:bsz, :, :new_t, :],
+                            self.pool.id_bias_buf[:bsz, :, :new_t],
+                            sm_scale=self.scale,
+                        )
+                        out_buf[:bsz].copy_(out_batch[:, :, 0, :])
+                        return out_buf
+
+            cfg = self.pool.sgf_config
+            layers = [self._promote_id_slot_to_field(rid) for rid, _ in active_reqs]
+            k_lens = [
+                ly.anchor_len
+                + (cfg.well_capacity if ly.has_gist else 0)
+                + ly.recalled_len
+                + ly.bridge_len
+                + ly.window_len
+                + 1
+                for ly in layers
+            ]
+            max_k = max(k_lens)
+            if bsz > self.pool.dec_k_buf.shape[0] or max_k > self.pool.dec_k_buf.shape[2]:
+                new_b = max(bsz, self.pool.dec_k_buf.shape[0])
+                new_k = max(max_k, self.pool.dec_k_buf.shape[2])
+                self.pool.dec_k_buf = torch.empty(
+                    (new_b, self.num_kv_heads, new_k, self.head_size),
+                    dtype=self.pool.dtype,
+                    device=self.pool.device,
+                )
+                self.pool.dec_v_buf = torch.empty(
+                    (new_b, self.num_kv_heads, new_k, self.head_size),
+                    dtype=self.pool.dtype,
+                    device=self.pool.device,
+                )
+                self.pool.dec_bias_buf = torch.full(
+                    (new_b, self.num_kv_heads, new_k),
+                    float("-inf"),
+                    dtype=torch.float32,
+                    device=self.pool.device,
+                )
+
+            dec_k = self.pool.dec_k_buf[:bsz, :, :max_k, :]
+            dec_v = self.pool.dec_v_buf[:bsz, :, :max_k, :]
+            dec_b = self.pool.dec_bias_buf[:bsz, :, :max_k]
+
+            for i, ((rid, _), ly, k_len) in enumerate(
+                zip(active_reqs, layers, k_lens, strict=True)
+            ):
+                k_cur = key[i : i + 1].transpose(0, 1)  # [H_kv, 1, D_h]
+                v_cur = value[i : i + 1].transpose(0, 1)
+                self._fill_kv_and_bias_into(
+                    rid, ly, k_cur, v_cur, dec_k[i], dec_v[i], dec_b[i]
+                )
+                if k_len < max_k:
+                    dec_b[i, :, k_len:max_k].fill_(float("-inf"))
+
+            q_batch = query[:bsz].unsqueeze(2)  # [B, H_q, 1, D_h]
+            out_batch = sgf_triton_attention(q_batch, dec_k, dec_v, dec_b, sm_scale=self.scale)
+            out_buf[:bsz].copy_(out_batch[:, :, 0, :])
+
+            for i, ly in enumerate(layers):
+                self._ingest_single_layer(
+                    ly, key[i : i + 1].transpose(0, 1), value[i : i + 1].transpose(0, 1)
+                )
+            return out_buf
+
         offset = 0
         for req_id, q_len in zip(req_ids, query_lens, strict=True):
             if q_len <= 0:
@@ -330,14 +765,12 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             q_slice = query[offset : offset + q_len]
             k_slice = key[offset : offset + q_len]
             v_slice = value[offset : offset + q_len]
-            outs.append(self.forward_single_request(req_id, q_slice, k_slice, v_slice))
+            out_buf[offset : offset + q_len].copy_(
+                self.forward_single_request(req_id, q_slice, k_slice, v_slice)
+            )
             offset += q_len
 
-        result = torch.cat(outs, dim=0) if outs else torch.zeros_like(query)
-        if output is not None:
-            output[: result.shape[0]].copy_(result)
-            return output
-        return result
+        return out_buf
 
 
 class SGFAttentionBackend(_VLLMAttentionBackend):  # type: ignore[misc]
