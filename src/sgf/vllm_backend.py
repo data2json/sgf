@@ -60,6 +60,9 @@ except ImportError:
 
 
 _LAST_META_CACHE: tuple[Any, list[str], list[int], list[int | None]] | None = None
+_ACTIVE_SGF_IMPLS: list[SGFAttentionImpl] = []
+_REHYDRATE_CAPTURE_SPAN: tuple[int, int] | None = None
+_REHYDRATE_CAPTURED_KV: list[tuple[Tensor, Tensor] | None] = []
 _WARMED_DEC_TAIL_KERNELS: set[tuple[int, int, torch.dtype]] = set()
 _WARMED_ATTN_MONO_KERNELS: set[tuple[int, int, int, int, torch.dtype]] = set()
 _WARMED_GIST_ROPE_KERNELS: set[tuple[int, int, torch.dtype]] = set()
@@ -1089,6 +1092,9 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 device=dev,
                 dtype=torch.bfloat16,
             )
+        self._pending_recalled: tuple[Tensor, Tensor, int] | None = None
+        if pool is None:
+            _ACTIVE_SGF_IMPLS.append(self)
         self._maybe_warmup_attn_and_monopoly()
 
     def _maybe_warmup_attn_and_monopoly(self) -> None:
@@ -1631,6 +1637,20 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 self.layer_idx, req_id, protected_req_ids=getattr(self, "_step_active_reqs", None)
             )
         self.pool.flush_dirty_for_key(self.layer_idx, req_id)
+
+        # Inject pending Stage 2 Orbital Recall KV blocks into [recalled pool] when ready
+        if self._pending_recalled is not None:
+            rec_k, rec_v, inject_at = self._pending_recalled
+            if layer.total_tokens + q_len >= inject_at and layer.total_tokens > 0:
+                r_cur = min(int(rec_k.shape[1]), self.pool.sgf_config.recalled_max)
+                layer.recalled_k[:, :r_cur, :].copy_(
+                    rec_k[:, :r_cur, :].to(device=self.pool.device, dtype=self.pool.dtype)
+                )
+                layer.recalled_v[:, :r_cur, :].copy_(
+                    rec_v[:, :r_cur, :].to(device=self.pool.device, dtype=self.pool.dtype)
+                )
+                layer.recalled_len = r_cur
+                self._pending_recalled = None
 
         q_b = query.transpose(0, 1).unsqueeze(0)  # [1, H_q, Q, D_h]
         k_cur = key.transpose(0, 1)  # [H_kv, Q, D_h]
@@ -2414,6 +2434,36 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 return output
             return torch.zeros_like(query)
 
+        # Stage 2 Orbital Recall ephemeral scratch prefill: zero mutation of live SGFFieldLayers
+        if _REHYDRATE_CAPTURE_SPAN is not None:
+            span_start, span_end = _REHYDRATE_CAPTURE_SPAN
+            q_len_r = int(query.shape[0])
+            q_b = query.transpose(0, 1).unsqueeze(0)
+            k_cur = key.transpose(0, 1)
+            v_cur = value.transpose(0, 1)
+            out_b = F.scaled_dot_product_attention(
+                q_b,
+                k_cur.unsqueeze(0),
+                v_cur.unsqueeze(0),
+                is_causal=(q_len_r > 1),
+                scale=self.scale,
+                enable_gqa=True,
+            )
+            if span_end <= q_len_r and span_start < span_end:
+                k_pre_span = self.pool.invert_rope_int_slice(
+                    k_cur[:, span_start:span_end, :], span_start, span_end - span_start
+                )
+                v_span = v_cur[:, span_start:span_end, :].detach().clone()
+                if self in _ACTIVE_SGF_IMPLS:
+                    idx_l = _ACTIVE_SGF_IMPLS.index(self)
+                    if idx_l < len(_REHYDRATE_CAPTURED_KV):
+                        _REHYDRATE_CAPTURED_KV[idx_l] = (k_pre_span.detach().clone(), v_span)
+            out_res = out_b[0].transpose(0, 1)
+            if output is not None:
+                output.copy_(out_res)
+                return output
+            return out_res
+
         if hasattr(attn_metadata, "req_ids") and hasattr(attn_metadata, "query_lens"):
             req_ids: list[str] = attn_metadata.req_ids
             query_lens: list[int] = attn_metadata.query_lens
@@ -2597,6 +2647,44 @@ class SGFAttentionBackend(_VLLMAttentionBackend):  # type: ignore[misc]
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
         return [64, 128, 256]
+
+
+def get_active_sgf_impls() -> list[SGFAttentionImpl]:
+    """Return all live `SGFAttentionImpl` global-attention layers registered in this process."""
+    return list(_ACTIVE_SGF_IMPLS)
+
+
+def begin_rehydration_capture(span_start: int, span_end: int) -> None:
+    """Enable ephemeral scratch capture for Stage 2 Orbital Recall KV rehydration."""
+    global _REHYDRATE_CAPTURE_SPAN, _REHYDRATE_CAPTURED_KV
+    _REHYDRATE_CAPTURE_SPAN = (span_start, span_end)
+    _REHYDRATE_CAPTURED_KV = [None] * len(_ACTIVE_SGF_IMPLS)
+
+
+def end_rehydration_capture() -> list[tuple[Tensor, Tensor]]:
+    """Disable ephemeral scratch capture and return captured pre-RoPE `(k_pre, v)` per layer."""
+    global _REHYDRATE_CAPTURE_SPAN, _REHYDRATE_CAPTURED_KV
+    _REHYDRATE_CAPTURE_SPAN = None
+    captured = [kv for kv in _REHYDRATE_CAPTURED_KV if kv is not None]
+    _REHYDRATE_CAPTURED_KV = []
+    return captured
+
+
+def set_vllm_recalled_pool(
+    per_layer_kv: list[tuple[Tensor, Tensor]],
+    inject_at_token: int = 1,
+) -> None:
+    """Stage pre-RoPE `(k_pre, v)` blocks for each global layer's `[recalled pool]`."""
+    for impl, (k_pre, v) in zip(_ACTIVE_SGF_IMPLS, per_layer_kv, strict=False):
+        impl._pending_recalled = (k_pre, v, inject_at_token)
+
+
+def clear_vllm_recalled_pool() -> None:
+    """Clear `[recalled pool]` across all registered vLLM `SGFAttentionImpl` layers."""
+    for impl in _ACTIVE_SGF_IMPLS:
+        impl._pending_recalled = None
+        for ly in impl.pool._layers.values():
+            ly.recalled_len = 0
 
 
 def register_sgf_vllm_backend() -> None:
