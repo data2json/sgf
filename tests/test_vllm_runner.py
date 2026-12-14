@@ -245,3 +245,47 @@ def test_single_chunk_bulk_prefill_with_recalled_preserves_pre_rope_keys() -> No
     finally:
         clear_vllm_recalled_pool()
         _ACTIVE_SGF_IMPLS.clear()
+
+
+def test_optional_the_and_three_step_superseding_chain() -> None:
+    """_OF_IS_RE must match without leading 'the', and A -> B -> C must retire both A and B."""
+    from sgf.orbital_store import OrbitalStore, extract_entity_and_attr
+
+    ea1, _ = extract_entity_and_attr("Launch code of Apollo is X1.")
+    ea2, _ = extract_entity_and_attr("Launch code of Apollo is X2.")
+    ea3, _ = extract_entity_and_attr("The launch code of Apollo is now X3.")
+    assert ea1 == ("apollo", "launch_code")
+    assert ea2 == ea1
+    assert ea3 == ea1
+
+    store = OrbitalStore()
+    tok = _FakeTokenizer()
+    try:
+        nll = torch.full((64,), 4.0, dtype=torch.float32)
+        r1 = store.ingest_text("Launch code of Apollo is X1.", nll, 0, 1, tok)[0]
+        r2 = store.ingest_text("Launch code of Apollo is X2.", nll, 20, 2, tok)[0]
+        r3 = store.ingest_text("The launch code of Apollo is now X3.", nll, 40, 3, tok)[0]
+        assert not store.meta[r1.record_id].is_active
+        assert not store.meta[r2.record_id].is_active
+        assert store.meta[r3.record_id].is_active
+
+        # Verify A -> B -> C filtering drops BOTH A (r1) and B (r2), keeping only C (r3)
+        cands = [
+            (store.get_record(r1.record_id), 1.0),
+            (store.get_record(r2.record_id), 1.0),
+            (r3, 1.0),
+        ]
+        active_ea_keys = {
+            rec.entity_attr_key
+            for rec, _ in cands
+            if rec.is_active and rec.entity_attr_key is not None
+        }
+        filtered = [
+            rec
+            for rec, _ in cands
+            if rec.is_active
+            or (rec.entity_attr_key is None or rec.entity_attr_key not in active_ea_keys)
+        ]
+        assert [r.record_id for r in filtered] == [r3.record_id]
+    finally:
+        store.close()

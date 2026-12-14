@@ -90,7 +90,7 @@ _SPLIT_RE = re.compile(r"(?<=[.!?;])\s+|\n+")
 # Assignment / entity-attribute patterns
 _ASSIGN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]{0,31})\s*(?::=|=|:)\s*([A-Za-z0-9_.\-'\"]+)")
 _OF_IS_RE = re.compile(
-    r"\bthe\s+([A-Za-z][A-Za-z0-9_ ]{1,24}?)\s+(?:of|for)\s+"
+    r"\b(?:the\s+)?([A-Za-z][A-Za-z0-9_ ]{1,24}?)\s+(?:of|for)\s+"
     r"([A-Za-z][A-Za-z0-9_ -]{1,31}?)\s+(?:is(?:\s+now)?|was|equals|now\s+is)\s+([^\s.,;]+)",
     re.IGNORECASE,
 )
