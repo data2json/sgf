@@ -325,7 +325,7 @@ class OrbitalStore:
     def is_in_ram_lru(self, record_id: int) -> bool:
         return record_id in self._lru
 
-    def _insert_record(self, rec: OrbitalRecord) -> None:
+    def _insert_record(self, rec: OrbitalRecord, *, commit: bool = True) -> None:
         # Handle superseding chain on matching (entity, attribute)
         if rec.entity_attr_key is not None and rec.entity_attr_key in self._active_by_ea:
             old_id = self._active_by_ea[rec.entity_attr_key]
@@ -370,7 +370,8 @@ class OrbitalStore:
                 rec.token_count,
             ),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
         # Update RAM inverted index and compact metadata
         for tok in set(extract_content_tokens(rec.statement_text)):
@@ -523,9 +524,11 @@ class OrbitalStore:
                 token_count=tok_end - tok_start,
             )
             self._next_id += 1
-            self._insert_record(rec)
+            self._insert_record(rec, commit=False)
             admitted.append(rec)
 
+        if admitted:
+            self._conn.commit()
         return admitted
 
     def write_eof_frequency_summary(
