@@ -132,7 +132,7 @@ def test_vllm_sgf_session_pool_and_forward() -> None:
     impl.forward_single_request("s0", q_pre[:150], k_pre[:150], v_pre[:150])
     impl.forward_single_request("s1", q_pre[150:], k_pre[150:], v_pre[150:])
 
-    for _ in range(10):
+    for _ in range(20):
         qd = torch.randn(2, 8, head_dim, device=device, dtype=torch.bfloat16) * 0.25
         kd = torch.randn(2, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
         vd = torch.randn(2, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
