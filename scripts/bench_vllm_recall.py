@@ -20,15 +20,55 @@ from vllm import LLM, SamplingParams
 from sgf.config import SGFConfig
 from sgf.vllm_runner import SGFVLLMRunner
 
-FILLER_LINE = (
-    "Routine telemetry log: subsystem nominal, pressure stable, temperature within bounds, "
-    "all sensors reporting standard baseline readings without anomalies.\n"
+_SUBSYSTEMS = (
+    "thermal-loop",
+    "power-bus",
+    "coolant-pump",
+    "gyro-array",
+    "solar-wing",
+    "comm-relay",
+    "star-tracker",
+    "battery-pack",
+    "reaction-wheel",
+    "propellant-valve",
+)
+_LOCATIONS = (
+    "sector-alpha",
+    "bay-north",
+    "deck-three",
+    "truss-east",
+    "module-west",
+    "node-four",
+    "hull-aft",
+    "core-central",
+)
+_TEMPLATES = (
+    "Entry {i}: {sub} in {loc} reported steady pressure and nominal voltage during cycle {c}.\n",
+    (
+        "Log {i}: inspection of {sub} at {loc} confirmed balanced load "
+        "and clean airflow in pass {c}.\n"
+    ),
+    (
+        "Note {i}: scheduled check on {sub} ({loc}) recorded baseline drift "
+        "within tolerance on run {c}.\n"
+    ),
+    (
+        "Status {i}: {sub} operating normally near {loc}; telemetry packet {c} "
+        "archived without alerts.\n"
+    ),
 )
 
 
 def _make_doc(total_lines: int, needle_line: int, needle_text: str) -> str:
-    lines = [FILLER_LINE] * total_lines
-    lines[needle_line] = needle_text + "\n"
+    lines: list[str] = []
+    for i in range(total_lines):
+        if i == needle_line:
+            lines.append(needle_text + "\n")
+        else:
+            tmpl = _TEMPLATES[i % len(_TEMPLATES)]
+            sub = _SUBSYSTEMS[(i * 3 + 1) % len(_SUBSYSTEMS)]
+            loc = _LOCATIONS[(i * 5 + 2) % len(_LOCATIONS)]
+            lines.append(tmpl.format(i=i, sub=sub, loc=loc, c=100 + (i * 7) % 899))
     return "".join(lines)
 
 
@@ -100,11 +140,18 @@ def main() -> None:
             "What is the recent passkey? Reply with only the code.",
             "RECENT-CODE-8834",
         ),
-        # Multi-chunk 128K probe
+        # Multi-chunk 128K probes (orbital OFF control + orbital ON)
         (
-            "128K_mid_orbital_pos64K",
+            "128K_mid_orbital_OFF",
+            False,
+            _make_doc(4570, 2285, "The deep orbital passkey is DEEP-ORBIT-9921."),
+            "What is the deep orbital passkey? Reply with only the code.",
+            "DEEP-ORBIT-9921",
+        ),
+        (
+            "128K_mid_orbital_ON",
             True,
-            _make_doc(5350, 2675, "The deep orbital passkey is DEEP-ORBIT-9921."),
+            _make_doc(4570, 2285, "The deep orbital passkey is DEEP-ORBIT-9921."),
             "What is the deep orbital passkey? Reply with only the code.",
             "DEEP-ORBIT-9921",
         ),
@@ -141,7 +188,7 @@ def main() -> None:
         f"- **Timestamp:** {ts}\n"
         f"- **Git commit:** `{_git_rev()}`\n"
         f"- **Model:** `{model_name}` (`bfloat16`, `--no-enable-prefix-caching`, "
-        f"`VLLM_ENABLE_V1_MULTIPROCESSING=0`)\n\n"
+        f"`VLLM_ENABLE_V1_MULTIPROCESSING=0`, non-repeating varied filler)\n\n"
         f"| Probe | Orbital | Total Tokens | Latency | Throughput (tok/s) | Recalled "
         f"| Resident VRAM (MB) | Expected | Output | Result |\n"
         f"| --- | :---: | ---: | ---: | ---: | ---: | ---: | --- | --- | :---: |\n"

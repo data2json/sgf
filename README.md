@@ -38,8 +38,9 @@ uv run python scripts/eval_chat_template.py --mode 128k --seed 42
   - Requires `VLLM_ENABLE_V1_MULTIPROCESSING=0` (in-process `EngineCore`; fails loudly otherwise).
   - Serializes `ask_document()` to one active request at a time (`num_reqs == 1` during Stage 2 capture and `[recalled pool]` injection; fails loudly on concurrent batches).
   - Uses structured-payload admission gating (`has_structured_payload`) rather than NLL surprisal gating, because vLLM `LLM.generate()` does not return full-body per-token prefill logits.
-- **Verified recall & speed (`benchmarks/vllm_recall_log.md`):** Reproduced via `VLLM_ENABLE_V1_MULTIPROCESSING=0 .venv-vllm/bin/python scripts/bench_vllm_recall.py` (`32K` mid-document needle misses with orbital OFF and passes at `14,459 tok/s` with orbital ON; `128K` mid-document needle at `pos ~64K` passes at `14,321 tok/s` in `8.97 s`).
-- **Multi-stream concurrency (`benchmarks/vllm_concurrency_log.md`):** Reproduced via `VLLM_ENABLE_V1_MULTIPROCESSING=0 .venv-vllm/bin/python scripts/bench_vllm_concurrency.py` (`1 / 2 / 4 / 8 / 16 / 32` concurrent `~4K`-prompt / `12`-output streams, Resident Field tier only, no orbital recall): `32/32` anchor-pinned stream isolation (line-0 passkeys, verifying zero cross-stream bleed), `32,847 tok/s` prefill-dominated peak, `1,064.2 MB` pre-allocated 64-slot SGF pool (`64 × 16.63 MB`, populated during startup warmup), and `+11.8 MB` Host RAM RSS (no `OrbitalStore`).
+- **Post-hardening throughput (`benchmarks/vllm_throughput_log.md`):** `8 × 2,048 / 64` random-dataset `vllm bench throughput` on `Qwen/Qwen3.5-0.8B` (`--max-num-seqs 64 --no-enable-prefix-caching`): **`10,215.32` total tok/s** (`309.56` output tok/s, `4.84` req/s).
+- **Verified recall & speed (`benchmarks/vllm_recall_log.md`):** Reproduced via `VLLM_ENABLE_V1_MULTIPROCESSING=0 .venv-vllm/bin/python scripts/bench_vllm_recall.py` with non-repeating varied filler: `32K` (`37K` tok) mid-document needle misses with orbital OFF (`'128'`) and passes with orbital ON (`16,480 tok/s`); `128K` (`127.9K` tok) mid-document needle misses with orbital OFF (`'479'`) and passes with orbital ON (`16,505 tok/s` in `7.75 s`).
+- **Multi-stream concurrency (`benchmarks/vllm_concurrency_log.md`):** Reproduced via `VLLM_ENABLE_V1_MULTIPROCESSING=0 .venv-vllm/bin/python scripts/bench_vllm_concurrency.py` (`1 / 2 / 4 / 8 / 16 / 32` concurrent `~4K`-prompt / `12`-output streams, Resident Field tier only, no orbital recall): `32/32` anchor-pinned stream isolation (line-0 passkeys, verifying zero cross-stream bleed), `32,847 tok/s` prefill-dominated peak, `1,064.2 MB` full 64-slot SGF pool (`64 × 16.63 MB`), and `+11.8 MB` Host RAM RSS (no `OrbitalStore`).
 
 ```bash
 vllm bench throughput \
@@ -72,7 +73,8 @@ vllm bench throughput \
 - `scripts/eval_chat_template.py` — Qwen3.5 chat-template + Instruct sampling evaluation
 - `scripts/bench_vllm_recall.py` — Live vLLM Two-Tier SGF recall & speed benchmark (writes `benchmarks/vllm_recall_log.md`)
 - `scripts/bench_vllm_concurrency.py` — Multi-stream (`1/2/4/8/16/32`) vLLM throughput, recall, VRAM & Host RAM sweep (writes `benchmarks/vllm_concurrency_log.md`)
-- `benchmarks/vllm_recall_log.md` — Logged vLLM recall & throughput results (`1.5K` single-chunk, `32K`, `128K`)
+- `benchmarks/vllm_throughput_log.md` — Post-hardening `8 × 2,048 / 64` `vllm bench throughput` log (`10,215.32 tok/s`)
+- `benchmarks/vllm_recall_log.md` — Varied-filler vLLM recall & throughput log (`1.5K` single-chunk, `32K` & `128K` orbital OFF vs ON)
 - `benchmarks/vllm_concurrency_log.md` — Logged `1 / 2 / 4 / 8 / 16 / 32`-stream throughput, recall, VRAM & Host RAM results
 - `SPEC.md` — Full clean-room technical specification
 
