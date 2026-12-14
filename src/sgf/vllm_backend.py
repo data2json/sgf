@@ -58,6 +58,120 @@ except ImportError:
 
 _LAST_META_CACHE: tuple[Any, list[str], list[int], list[int | None]] | None = None
 _WARMED_DEC_TAIL_KERNELS: set[tuple[int, int, torch.dtype]] = set()
+_WARMED_ATTN_MONO_KERNELS: set[tuple[int, int, int, int, torch.dtype]] = set()
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_gist_attn_from_lse_kernel(  # type: ignore[no-untyped-def]
+    QLast_ptr,
+    KRead_ptr,
+    Bias_ptr,
+    LSE_ptr,
+    GOff_ptr,
+    OutAttn_ptr,
+    stride_qb,
+    stride_qh,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_bb,
+    stride_bh,
+    stride_lseb,
+    stride_lseh,
+    stride_ob,
+    stride_oh,
+    cap,
+    sm_scale,
+    HEAD_DIM: tl.constexpr,
+    GROUPS: tl.constexpr,
+    BLOCK_C_TILE: tl.constexpr,
+) -> None:
+    pid_c = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_b = tl.program_id(2)
+
+    offs_c = pid_c * BLOCK_C_TILE + tl.arange(0, BLOCK_C_TILE)
+    c_mask = offs_c < cap
+    offs_d = tl.arange(0, HEAD_DIM)
+
+    g_off = tl.load(GOff_ptr + pid_b).to(tl.int32)
+    col_idx = g_off + offs_c
+
+    k_base = KRead_ptr + pid_b * stride_kb + pid_h * stride_kh
+    k_tile = tl.load(
+        k_base + col_idx[:, None] * stride_kn + offs_d[None, :],
+        mask=c_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    b_tile = tl.load(
+        Bias_ptr + pid_b * stride_bb + pid_h * stride_bh + col_idx,
+        mask=c_mask,
+        other=float("-inf"),
+    ).to(tl.float32)
+    valid_b = c_mask & (b_tile > -1.0e30)
+
+    prob_sum = tl.zeros((BLOCK_C_TILE,), dtype=tl.float32)
+    for g in tl.static_range(0, GROUPS):
+        h_q = pid_h * GROUPS + g
+        q_g = tl.load(QLast_ptr + pid_b * stride_qb + h_q * stride_qh + offs_d).to(tl.float32)
+        lse_g = tl.load(LSE_ptr + pid_b * stride_lseb + h_q * stride_lseh).to(tl.float32)
+        scores_g = tl.sum(k_tile * q_g[None, :], axis=1) * sm_scale + b_tile
+        p_g = tl.where(valid_b & (lse_g < 1.0e30), tl.exp(scores_g - lse_g), 0.0)
+        prob_sum += p_g
+
+    out_ptrs = OutAttn_ptr + pid_b * stride_ob + pid_h * stride_oh + offs_c
+    tl.store(out_ptrs, prob_sum * (1.0 / GROUPS), mask=c_mask)
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_monopoly_batch_inplace_kernel(  # type: ignore[no-untyped-def]
+    PtrTable_ptr,
+    GistAttn_ptr,
+    stride_ab,
+    stride_ah,
+    cap,
+    decay,
+    mono_thresh,
+    mono_max_steps,
+    BLOCK_C: tl.constexpr,
+) -> None:
+    pid_h = tl.program_id(0)
+    pid_b = tl.program_id(1)
+
+    t_base = PtrTable_ptr + pid_b * 4
+    mass_ptr = tl.load(t_base + 0).to(tl.pointer_type(tl.float32))
+    ema_ptr = tl.load(t_base + 1).to(tl.pointer_type(tl.float32))
+    steps_ptr = tl.load(t_base + 2).to(tl.pointer_type(tl.int32))
+    valid_ptr = tl.load(t_base + 3).to(tl.pointer_type(tl.int8))
+
+    offs = tl.arange(0, BLOCK_C)
+    mask = offs < cap
+    base = pid_h * cap + offs
+
+    v_i8 = tl.load(valid_ptr + base, mask=mask, other=0)
+    valid = mask & (v_i8 != 0)
+
+    step_attn = tl.load(
+        GistAttn_ptr + pid_b * stride_ab + pid_h * stride_ah + offs,
+        mask=valid,
+        other=0.0,
+    ).to(tl.float32)
+    ema = tl.load(ema_ptr + base, mask=valid, other=0.0).to(tl.float32)
+    m = tl.load(mass_ptr + base, mask=valid, other=0.0).to(tl.float32)
+    steps = tl.load(steps_ptr + base, mask=valid, other=0).to(tl.int32)
+
+    new_ema = tl.where(valid, (1.0 - decay) * ema + decay * step_attn, 0.0)
+    gist_total = tl.maximum(tl.sum(step_attn, axis=0), 1e-8)
+    is_mono = valid & ((step_attn / gist_total) > mono_thresh)
+    next_steps = tl.where(is_mono, steps + 1, 0)
+    release = valid & (next_steps >= mono_max_steps)
+
+    new_m = tl.where(release, 1.0, m)
+    new_steps = tl.where(release, 0, next_steps)
+
+    tl.store(ema_ptr + base, new_ema, mask=mask)
+    tl.store(mass_ptr + base, new_m, mask=mask)
+    tl.store(steps_ptr + base, new_steps, mask=mask)
 
 
 @triton.jit  # type: ignore[untyped-decorator]
@@ -232,6 +346,17 @@ class SGFSessionPool:
         )
         self.dec_meta_cpu: Tensor = torch.zeros((16, 4), dtype=torch.int32, device="cpu")
         self.dec_meta_gpu: Tensor = torch.zeros((16, 4), dtype=torch.int32, device=self.device)
+        self.lse_buf: Tensor = torch.empty((16, 64), dtype=torch.float32, device=self.device)
+        self.gist_attn_buf: Tensor = torch.empty(
+            (16, num_kv_heads, self.sgf_config.well_capacity),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.mono_ptrs_cpu: Tensor = torch.zeros((16, 4), dtype=torch.int64, device="cpu")
+        self.mono_ptrs_gpu: Tensor = torch.zeros((16, 4), dtype=torch.int64, device=self.device)
+        self.mono_goff_cpu: Tensor = torch.zeros((16,), dtype=torch.int32, device="cpu")
+        self.mono_goff_gpu: Tensor = torch.zeros((16,), dtype=torch.int32, device=self.device)
+        self._mono_cache_key: tuple[tuple[int, ...], tuple[int, ...]] | None = None
         # Tracks (layer_idx, req_id, gist_ver, rope_L, synced_L, is_dirty, g_end) in dec_*_buf[row]
         self.dec_slot_owner: list[tuple[int, str, int, int, int, bool, int] | None] = [None] * 16
 
@@ -623,6 +748,91 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 device=dev,
                 dtype=torch.bfloat16,
             )
+        self._maybe_warmup_attn_and_monopoly()
+
+    def _maybe_warmup_attn_and_monopoly(self) -> None:
+        if self.pool.device.type != "cuda" or self.head_size not in (64, 128, 256):
+            return
+        groups = self.num_heads // self.num_kv_heads
+        c = self.pool.sgf_config.well_capacity
+        block_c = triton.next_power_of_2(max(c, 16))
+        if groups > 16 or block_c > 2048:
+            return
+        wkey = (self.num_heads, self.num_kv_heads, self.head_size, block_c, self.pool.dtype)
+        if wkey in _WARMED_ATTN_MONO_KERNELS:
+            return
+        _WARMED_ATTN_MONO_KERNELS.add(wkey)
+
+        if self.num_heads > self.pool.lse_buf.shape[1]:
+            self.pool.lse_buf = torch.empty(
+                (self.pool.lse_buf.shape[0], self.num_heads),
+                dtype=torch.float32,
+                device=self.pool.device,
+            )
+
+        # Pre-warm strided (Q=1, even & odd K) and contiguous (Q=1, Q=32) Triton attention variants
+        q1 = torch.zeros(
+            (2, self.num_heads, 1, self.head_size),
+            dtype=self.pool.dtype,
+            device=self.pool.device,
+        )
+        for k_w in (64, 65):
+            if k_w <= self.pool.dec_k_buf.shape[2]:
+                sgf_triton_attention(
+                    q1,
+                    self.pool.dec_k_buf[:2, :, :k_w, :],
+                    self.pool.dec_v_buf[:2, :, :k_w, :],
+                    self.pool.dec_bias_buf[:2, :, :k_w],
+                    sm_scale=self.scale,
+                    out_lse=self.pool.lse_buf[:2, : self.num_heads],
+                )
+                sgf_triton_attention(
+                    q1,
+                    self.pool.dec_k_buf[:2, :, :k_w, :],
+                    self.pool.dec_v_buf[:2, :, :k_w, :],
+                    self.pool.dec_bias_buf[:2, :, :k_w],
+                    sm_scale=self.scale,
+                )
+        for q_w in (1, 2, 32):
+            qc = torch.zeros(
+                (1, self.num_heads, q_w, self.head_size),
+                dtype=self.pool.dtype,
+                device=self.pool.device,
+            )
+            for k_w in (64, 65, 66):
+                if k_w >= q_w and k_w <= self.pool.read_k_buf.shape[2]:
+                    sgf_triton_attention(
+                        qc,
+                        self.pool.read_k_buf[:, :, :k_w, :],
+                        self.pool.read_v_buf[:, :, :k_w, :],
+                        self.pool.read_bias_buf[:, :, :k_w],
+                        sm_scale=self.scale,
+                        out_lse=self.pool.lse_buf[:1, : self.num_heads],
+                    )
+                    sgf_triton_attention(
+                        qc,
+                        self.pool.read_k_buf[:, :, :k_w, :],
+                        self.pool.read_v_buf[:, :, :k_w, :],
+                        self.pool.read_bias_buf[:, :, :k_w],
+                        sm_scale=self.scale,
+                    )
+
+        dummy_ly = SGFFieldLayer(
+            self.num_kv_heads,
+            self.head_size,
+            self.pool.sgf_config,
+            self.pool.device,
+            self.pool.dtype,
+        )
+        dummy_ly.has_gist = True
+        self._update_monopoly_from_lse(
+            [dummy_ly],
+            q1[:1, :, 0, :],
+            self.pool.dec_k_buf[:1, :, : max(64, c), :],
+            self.pool.dec_bias_buf[:1, :, : max(64, c)],
+            self.pool.lse_buf[:1, : self.num_heads],
+            [0],
+        )
 
     def _fill_kv_and_bias_into(
         self,
@@ -1053,13 +1263,120 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             k_cur = self.pool.shift_rope_scalar(k_cur, delta)
 
         k_all, v_all, slot_bias = self._assemble_kv_and_bias(req_id, layer, k_cur, v_cur)
-        out_b = sgf_triton_attention(q_b, k_all, v_all, slot_bias, sm_scale=self.scale)
         if layer.has_gist:
-            self._update_monopoly_probe(
-                [layer], q_b[:, :, -1:, :], k_all, slot_bias, [layer.anchor_len]
+            if self.num_heads > self.pool.lse_buf.shape[1]:
+                self.pool.lse_buf = torch.empty(
+                    (max(16, self.pool.lse_buf.shape[0]), self.num_heads),
+                    dtype=torch.float32,
+                    device=self.pool.device,
+                )
+            lse_1 = self.pool.lse_buf[:1, : self.num_heads]
+            out_b = sgf_triton_attention(
+                q_b, k_all, v_all, slot_bias, sm_scale=self.scale, out_lse=lse_1
             )
+            self._update_monopoly_from_lse(
+                [layer], q_b[:, :, -1, :], k_all, slot_bias, lse_1, [layer.anchor_len]
+            )
+        else:
+            out_b = sgf_triton_attention(q_b, k_all, v_all, slot_bias, sm_scale=self.scale)
         self._ingest_single_layer(layer, k_cur, v_cur)
         return out_b[0].transpose(0, 1)  # [Q, H_q, D_h]
+
+    def _update_monopoly_from_lse(
+        self,
+        layers: list[SGFFieldLayer],
+        q_last_2d: Tensor,
+        k_read: Tensor,
+        slot_bias: Tensor,
+        lse: Tensor,
+        g_offsets: list[int],
+    ) -> None:
+        """Fused 2-launch Triton monopoly updater reading only `C` gist columns + `lse`."""
+        bsz = len(layers)
+        groups = self.num_heads // self.num_kv_heads
+        c = self.pool.sgf_config.well_capacity
+        block_c = triton.next_power_of_2(max(c, 16))
+        if (
+            self.pool.device.type != "cuda"
+            or self.head_size not in (64, 128, 256)
+            or groups > 16
+            or block_c > 2048
+            or not all(ly.has_gist for ly in layers)
+        ):
+            self._update_monopoly_probe(
+                layers, q_last_2d.unsqueeze(2), k_read, slot_bias, g_offsets
+            )
+            return
+
+        if bsz > self.pool.gist_attn_buf.shape[0]:
+            new_b = max(bsz, self.pool.gist_attn_buf.shape[0] * 2)
+            self.pool.gist_attn_buf = torch.empty(
+                (new_b, self.num_kv_heads, c), dtype=torch.float32, device=self.pool.device
+            )
+            self.pool.mono_ptrs_cpu = torch.zeros((new_b, 4), dtype=torch.int64, device="cpu")
+            self.pool.mono_ptrs_gpu = torch.zeros(
+                (new_b, 4), dtype=torch.int64, device=self.pool.device
+            )
+            self.pool.mono_goff_cpu = torch.zeros((new_b,), dtype=torch.int32, device="cpu")
+            self.pool.mono_goff_gpu = torch.zeros(
+                (new_b,), dtype=torch.int32, device=self.pool.device
+            )
+            self.pool._mono_cache_key = None
+
+        cache_key = (tuple(ly.mass.data_ptr() for ly in layers), tuple(g_offsets))
+        if self.pool._mono_cache_key != cache_key:
+            ptrs_cpu = self.pool.mono_ptrs_cpu
+            goff_cpu = self.pool.mono_goff_cpu
+            for i, (ly, go) in enumerate(zip(layers, g_offsets, strict=True)):
+                ptrs_cpu[i, 0] = ly.mass.data_ptr()
+                ptrs_cpu[i, 1] = ly.attn_ema.data_ptr()
+                ptrs_cpu[i, 2] = ly.monopoly_steps.data_ptr()
+                ptrs_cpu[i, 3] = ly.valid_mask.data_ptr()
+                goff_cpu[i] = go
+            self.pool.mono_ptrs_gpu[:bsz].copy_(ptrs_cpu[:bsz], non_blocking=True)
+            self.pool.mono_goff_gpu[:bsz].copy_(goff_cpu[:bsz], non_blocking=True)
+            self.pool._mono_cache_key = cache_key
+
+        q_c = q_last_2d if q_last_2d.stride(-1) == 1 else q_last_2d.contiguous()
+        grid_g = (triton.cdiv(c, 16), self.num_kv_heads, bsz)
+        _sgf_gist_attn_from_lse_kernel[grid_g](
+            q_c,
+            k_read,
+            slot_bias,
+            lse,
+            self.pool.mono_goff_gpu,
+            self.pool.gist_attn_buf,
+            q_c.stride(0),
+            q_c.stride(1),
+            k_read.stride(0),
+            k_read.stride(1),
+            k_read.stride(2),
+            slot_bias.stride(0),
+            slot_bias.stride(1),
+            lse.stride(0),
+            lse.stride(1),
+            self.pool.gist_attn_buf.stride(0),
+            self.pool.gist_attn_buf.stride(1),
+            c,
+            self.scale,
+            HEAD_DIM=self.head_size,
+            GROUPS=groups,
+            BLOCK_C_TILE=16,
+            num_warps=4,
+        )
+        h_cfg = self.pool.sgf_config.heuristics
+        _sgf_monopoly_batch_inplace_kernel[(self.num_kv_heads, bsz)](
+            self.pool.mono_ptrs_gpu,
+            self.pool.gist_attn_buf,
+            self.pool.gist_attn_buf.stride(0),
+            self.pool.gist_attn_buf.stride(1),
+            c,
+            h_cfg.attn_ema_decay,
+            h_cfg.monopoly_attn_threshold,
+            h_cfg.monopoly_max_steps,
+            BLOCK_C=block_c,
+            num_warps=4,
+        )
 
     def _update_monopoly_probe(
         self,
@@ -1447,10 +1764,21 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                     num_warps=4,
                 )
 
+                if bsz > self.pool.lse_buf.shape[0] or self.num_heads > self.pool.lse_buf.shape[1]:
+                    self.pool.lse_buf = torch.empty(
+                        (max(bsz, self.pool.lse_buf.shape[0]), max(self.num_heads, self.pool.lse_buf.shape[1])),
+                        dtype=torch.float32,
+                        device=self.pool.device,
+                    )
+                lse_b = self.pool.lse_buf[:bsz, : self.num_heads]
                 q_batch = q_use.unsqueeze(2)  # [B, H_q, 1, D_h]
-                out_batch = sgf_triton_attention(q_batch, dec_k, dec_v, dec_b, sm_scale=self.scale)
+                out_batch = sgf_triton_attention(
+                    q_batch, dec_k, dec_v, dec_b, sm_scale=self.scale, out_lse=lse_b
+                )
                 out_buf[:bsz].copy_(out_batch[:, :, 0, :])
-                self._update_monopoly_probe(layers, q_batch, dec_k, dec_b, [g_off] * bsz)
+                self._update_monopoly_from_lse(
+                    layers, q_use, dec_k, dec_b, lse_b, [g_off] * bsz
+                )
 
                 b_max = cfg.bridge_size
                 new_tail = b_max + w0
