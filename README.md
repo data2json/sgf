@@ -38,6 +38,7 @@ uv run python scripts/eval_chat_template.py --mode 128k --seed 42
   - Requires `VLLM_ENABLE_V1_MULTIPROCESSING=0` (in-process `EngineCore`; fails loudly otherwise).
   - Serializes `ask_document()` to one active request at a time (`num_reqs == 1` during Stage 2 capture and `[recalled pool]` injection; fails loudly on concurrent batches).
   - Uses structured-payload admission gating (`has_structured_payload`) rather than NLL surprisal gating, because vLLM `LLM.generate()` does not return full-body per-token prefill logits.
+- **Verified recall & speed (`benchmarks/vllm_recall_log.md`):** Reproduced via `VLLM_ENABLE_V1_MULTIPROCESSING=0 .venv-vllm/bin/python scripts/bench_vllm_recall.py` (`32K` mid-document needle misses with orbital OFF and passes at `14,459 tok/s` with orbital ON; `128K` mid-document needle at `pos ~64K` passes at `14,321 tok/s` in `8.97 s`).
 
 ```bash
 vllm bench throughput \
@@ -68,6 +69,8 @@ vllm bench throughput \
 - `src/sgf/orbital_recall.py` — Stage 1 IDF + 5-hop closure & Stage 2 shared-weight KV rehydration
 - `src/sgf/runner.py` — Continuous cross-chunk surprisal, long-doc chunking, and turn loop
 - `scripts/eval_chat_template.py` — Qwen3.5 chat-template + Instruct sampling evaluation
+- `scripts/bench_vllm_recall.py` — Live vLLM Two-Tier SGF recall & speed benchmark (writes `benchmarks/vllm_recall_log.md`)
+- `benchmarks/vllm_recall_log.md` — Logged vLLM recall & throughput results (`1.5K` single-chunk, `32K`, `128K`)
 - `SPEC.md` — Full clean-room technical specification
 
 ## License

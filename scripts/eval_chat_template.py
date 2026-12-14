@@ -22,10 +22,7 @@ _SYS_PROMPT = (
 
 
 def _wrap_chat(question: str) -> str:
-    return (
-        f"<|im_start|>user\n{question}<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    )
+    return f"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
 def _run_probes(
@@ -81,9 +78,7 @@ def run_18k(seed: int = 42) -> None:
             "Status update: The launch_code of Apollo is ALPHA111.\n", chunk_size=512
         )
         runner.feed_chunks(filler, chunk_size=2048)
-        runner.feed_chunks(
-            "Status update: The launch_code of Apollo is BETA999.\n", chunk_size=512
-        )
+        runner.feed_chunks("Status update: The launch_code of Apollo is BETA999.\n", chunk_size=512)
         runner.feed_chunks(filler, chunk_size=2048)
         _run_probes(
             runner,
@@ -148,10 +143,7 @@ def run_128k(seed: int = 42) -> None:
             "Variable log: V4 = V3.\n",
             "Variable log: W4 = W3.\n",
             "Variable log: V5 = V4.\n",
-            (
-                "Variable log: W5 = W4.\n"
-                "Status update: The launch_code of Apollo is BETA999.\n"
-            ),
+            ("Variable log: W5 = W4.\nStatus update: The launch_code of Apollo is BETA999.\n"),
         ]
 
         vram_early: int | None = None
