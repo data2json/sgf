@@ -98,8 +98,8 @@ class SGFSessionPool:
             (16, num_kv_heads, 1280), float("-inf"), dtype=torch.float32, device=self.device
         )
         self._layers: dict[tuple[int, str], SGFFieldLayer] = {}
-        # Cached identity-regime gist RoPE + bias keyed by (layer_idx, req_id) -> (version, k, b)
-        self._gist_cache: dict[tuple[int, str], tuple[int, Tensor, Tensor]] = {}
+        # Cached gist RoPE + bias keyed by (layer_idx, req_id) -> (version, cached_L, k_rot, b)
+        self._gist_cache: dict[tuple[int, str], tuple[int, int, Tensor, Tensor]] = {}
         # Fast contiguous identity-regime slot pool (L <= A + S, recalled == 0):
         # Maps (layer_idx, req_id) -> slot_idx in id_k_buf / id_v_buf / id_bias_buf
         id_cap = self.sgf_config.frame_span + self.sgf_config.max_anchor_size
@@ -132,6 +132,16 @@ class SGFSessionPool:
         self.id_bias_buf[slot].fill_(float("-inf"))
         return slot
 
+    def apply_rope_bounded_float(self, x: Tensor, positions: Tensor) -> Tensor:
+        """Fast fp32 RoPE for bounded frame positions `positions <= 4096` (phase err < 1e-6)."""
+        rdim = self.rotary_dim
+        angles = positions.unsqueeze(-1) * self.inv_freq
+        emb = torch.cat((angles, angles), dim=-1)
+        x_rot = x[..., :rdim].float()
+        rotated = (x_rot * torch.cos(emb) + _rotate_half(x_rot) * torch.sin(emb)).to(dtype=x.dtype)
+        if rdim == x.shape[-1]:
+            return rotated
+        return torch.cat((rotated, x[..., rdim:]), dim=-1)
     def apply_rope_inplace_int(self, buf: Tensor, start: int, length: int) -> None:
         """Apply forward RoPE in-place on `buf[..., :rotary_dim]` for `[start..start+length-1]`."""
         end = start + length
@@ -271,7 +281,6 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
     ) -> int:
         """Fill `[H_kv, K_total, D_h]` KV and `[H_kv, K_total]` bias into pre-allocated slices."""
         cfg = self.pool.sgf_config
-        inv_freq = self.pool.inv_freq
 
         a = layer.anchor_len
         r = layer.recalled_len
@@ -294,17 +303,31 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             c = cfg.well_capacity
             cache_key = (self.layer_idx, req_id)
             cached = self.pool._gist_cache.get(cache_key)
-            if not bounded and cached is not None and cached[0] == layer.gist_version:
-                k_dst[:, off : off + c, :].copy_(cached[1])
-                b_dst[:, off : off + c].copy_(cached[2])
+            if cached is not None and cached[0] == layer.gist_version:
+                b_gist = cached[3]
+                if not bounded or (layer.total_tokens - cached[1]) < 8:
+                    k_gist_rot = cached[2]
+                else:
+                    gist_pos = layer.get_gist_frame_positions()
+                    k_gist_rot = self.pool.apply_rope_bounded_float(layer.kappa, gist_pos)
+                    self.pool._gist_cache[cache_key] = (
+                        layer.gist_version,
+                        layer.total_tokens,
+                        k_gist_rot,
+                        b_gist,
+                    )
             else:
                 gist_pos = layer.get_gist_frame_positions()
-                k_gist_rot = apply_rope_pos(layer.kappa, gist_pos, inv_freq)
+                k_gist_rot = self.pool.apply_rope_bounded_float(layer.kappa, gist_pos)
                 b_gist = layer.get_gist_logit_bias()
-                k_dst[:, off : off + c, :].copy_(k_gist_rot)
-                b_dst[:, off : off + c].copy_(b_gist)
-                if not bounded:
-                    self.pool._gist_cache[cache_key] = (layer.gist_version, k_gist_rot, b_gist)
+                self.pool._gist_cache[cache_key] = (
+                    layer.gist_version,
+                    layer.total_tokens,
+                    k_gist_rot,
+                    b_gist,
+                )
+            k_dst[:, off : off + c, :].copy_(k_gist_rot)
+            b_dst[:, off : off + c].copy_(b_gist)
             v_dst[:, off : off + c, :].copy_(layer.nu)
             off += c
 
@@ -438,6 +461,44 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
     ) -> None:
         """Ingest `k_cur, v_cur` (`[H_kv, Q, D_h]`) into `window -> bridge -> gist`."""
         q_len = k_cur.shape[1]
+        w_max = self.pool.sgf_config.window_size
+        b_max = self.pool.sgf_config.bridge_size
+
+        # Bulk prefill fast path for empty layer with q_len > w_max:
+        # De-rotate once, absorb [0 : q_len - w_max] directly into gist, copy tail into window.
+        if layer.total_tokens == 0 and q_len > w_max:
+            t_end = q_len
+            true_pos = (
+                self.pool.pos_arange_lut[:t_end]
+                if t_end <= self.pool.pos_arange_lut.shape[0]
+                else torch.arange(0, t_end, device=self.pool.device, dtype=torch.float32)
+            )
+            k_all_pre = self.pool.invert_rope_int_slice(k_cur, 0, q_len)
+            n_gist = q_len - w_max
+            n_init = min(n_gist, self.pool.sgf_config.n_wells)
+            layer.bulk_init_wells(
+                k_all_pre[:, :n_init, :],
+                v_cur[:, :n_init, :],
+                true_pos[:n_init],
+            )
+            cur = n_init
+            while cur < n_gist:
+                end = min(cur + b_max, n_gist)
+                layer.absorb_tokens(
+                    k_all_pre[:, cur:end, :],
+                    v_cur[:, cur:end, :],
+                    true_pos[cur:end],
+                )
+                cur = end
+            layer.window_k[:, :w_max, :].copy_(k_all_pre[:, n_gist:q_len, :])
+            layer.window_v[:, :w_max, :].copy_(v_cur[:, n_gist:q_len, :])
+            layer.window_pos[:w_max].copy_(true_pos[n_gist:q_len])
+            layer.window_len = w_max
+            layer.window_head = 0
+            layer.tail_is_post_rope = False
+            layer.total_tokens = q_len
+            return
+
         if layer.tail_is_post_rope:
             k_store = k_cur
         else:
@@ -452,8 +513,6 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 layer.total_tokens, t_end, device=self.pool.device, dtype=torch.float32
             )
 
-        w_max = self.pool.sgf_config.window_size
-        b_max = self.pool.sgf_config.bridge_size
         cursor = 0
         while cursor < q_len:
             rem = q_len - cursor

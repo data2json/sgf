@@ -16,6 +16,19 @@ from sgf.config import SGFHeuristicsConfig
 _STRUCTURED_PAYLOAD_RE = re.compile(
     r"(?:\d|[=:]|\b[A-Z][A-Za-z0-9_]{1,}\b|\b[0-9a-fA-F]{6,}\b)"
 )
+_TRIU_MASK_CACHE: dict[tuple[int, torch.device], Tensor] = {}
+
+
+def _get_triu_mask(cap: int, device: torch.device) -> Tensor:
+    key = (cap, device)
+    mask = _TRIU_MASK_CACHE.get(key)
+    if mask is None:
+        mask = torch.triu(
+            torch.ones((cap, cap), dtype=torch.bool, device=device),
+            diagonal=1,
+        ).unsqueeze(0)
+        _TRIU_MASK_CACHE[key] = mask
+    return mask
 
 
 def has_structured_payload(text: str) -> bool:
@@ -56,6 +69,7 @@ def compute_pairwise_merge_cost(
     topic_id: Tensor,
     valid_mask: Tensor,
     cfg: SGFHeuristicsConfig,
+    triu_mask: Tensor | None = None,
 ) -> Tensor:
     """Compute upper-triangular pairwise merge cost C(i, j) per KV head (SPEC Sec. 4.1).
 
@@ -65,17 +79,6 @@ def compute_pairwise_merge_cost(
               + lambda_topic * I[topic_i != topic_j]
 
     Invalid slots and lower-triangular/diagonal entries (i >= j) are set to +inf.
-
-    Args:
-        kappa: `[H_kv, C, D_h]` pre-RoPE key centroids.
-        mass: `[H_kv, C]` fp32 token masses.
-        attn_ema: `[H_kv, C]` fp32 attention EMA weights.
-        topic_id: `[H_kv, C]` int16 topic codebook indices.
-        valid_mask: `[H_kv, C]` bool mask of active wells.
-        cfg: Isolated heuristics configuration.
-
-    Returns:
-        `cost`: `[H_kv, C, C]` fp32 upper-triangular merge cost matrix.
     """
     _, cap, _ = kappa.shape
     kappa_f = kappa.to(dtype=torch.float32)
@@ -94,12 +97,9 @@ def compute_pairwise_merge_cost(
 
     cost = cos_dist + mass_term + attn_term + topic_term
 
-    # Mask out invalid pairs and lower-triangle + diagonal (keep strictly i < j)
     pair_valid = valid_mask.unsqueeze(-1) & valid_mask.unsqueeze(-2)
-    triu_mask = torch.triu(
-        torch.ones((cap, cap), dtype=torch.bool, device=kappa.device),
-        diagonal=1,
-    ).unsqueeze(0)
+    if triu_mask is None:
+        triu_mask = _get_triu_mask(cap, kappa.device)
     allowed = pair_valid & triu_mask
     return cost.masked_fill(~allowed, float("inf"))
 
