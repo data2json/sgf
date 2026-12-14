@@ -18,6 +18,66 @@ from sgf.heuristics import (
 )
 
 _WARMED_MERGE_KERNELS: set[tuple[int, int, int, torch.dtype]] = set()
+_WARMED_FRAME_POS_KERNELS: set[int] = set()
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _triton_fmax(a, b):  # type: ignore[no-untyped-def]
+    return tl.maximum(a, b)
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_gist_frame_pos_kernel(  # type: ignore[no-untyped-def]
+    Pos_ptr,
+    Valid_ptr,
+    Out_ptr,
+    cap,
+    l_f,
+    g_far,
+    g_near,
+    wb,
+    BLOCK_C: tl.constexpr,
+) -> None:
+    pid_h = tl.program_id(0)
+    offs_c = tl.arange(0, BLOCK_C)
+    mask_c = offs_c < cap
+    h_off = pid_h * cap
+
+    valid = tl.load(Valid_ptr + h_off + offs_c, mask=mask_c, other=False).to(tl.int1) & mask_c
+    n_valid = tl.sum(valid.to(tl.int32), axis=0)
+    if n_valid == 0:
+        tl.store(Out_ptr + h_off + offs_c, 0.0, mask=mask_c)
+        return
+
+    p = tl.load(Pos_ptr + h_off + offs_c, mask=valid, other=float("inf")).to(tl.float32)
+    p_old = tl.min(p, axis=0)
+    age = tl.maximum(l_f - p, wb)
+    denom_d = tl.maximum(l_f - p_old - wb, 1.0)
+    u = tl.minimum(tl.maximum((age - wb) / denom_d, 0.0), 1.0)
+    x_tilde = tl.where(valid, g_near - u * (g_near - g_far), float("inf"))
+
+    INF_KEY: tl.constexpr = 1 << 62
+    xt_bits = tl.maximum(x_tilde, 0.0).to(tl.int32, bitcast=True).to(tl.int64)
+    sort_key = tl.where(valid, (xt_bits << 16) | offs_c.to(tl.int64), INF_KEY)
+    sorted_key = tl.sort(sort_key, dim=0)
+
+    valid_sorted = offs_c < n_valid
+    orig_slot = (sorted_key & 0xFFFF).to(tl.int32)
+    sorted_xt = ((sorted_key >> 16) & 0x7FFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+
+    n_val_f = n_valid.to(tl.float32)
+    gap = tl.minimum((g_near - g_far) / tl.maximum(n_val_f - 1.0, 1.0), 1.0)
+    rank_f = offs_c.to(tl.float32)
+    lo = g_far + rank_f * gap
+    hi = g_near - tl.maximum(n_val_f - 1.0 - rank_f, 0.0) * gap
+
+    x_prime = tl.where(valid_sorted, tl.minimum(tl.maximum(sorted_xt, lo), hi), -1.0e30)
+    shifted = x_prime - rank_f * gap
+    cum_shifted = tl.associative_scan(shifted, axis=0, combine_fn=_triton_fmax)
+    x_sorted = cum_shifted + rank_f * gap
+
+    tl.store(Out_ptr + h_off + offs_c, 0.0, mask=mask_c & (~valid))
+    tl.store(Out_ptr + h_off + orig_slot, x_sorted, mask=valid_sorted)
 
 
 @triton.jit  # type: ignore[untyped-decorator]
@@ -388,7 +448,7 @@ def compute_gist_frame_positions(
     if total_tokens <= anchor_len + frame_span:
         return torch.where(valid_mask, pos, torch.zeros_like(pos))
 
-    _, cap = pos.shape
+    h_kv, cap = pos.shape
     device = pos.device
 
     t_tail = recalled_len + bridge_len + window_len
@@ -396,6 +456,23 @@ def compute_gist_frame_positions(
     g_near = float(anchor_len + frame_span - t_tail - 1)
     wb = float(window_len + bridge_len)
     l_f = float(total_tokens)
+
+    block_c = triton.next_power_of_2(max(cap, 16))
+    if pos.is_cuda and block_c <= 1024 and pos.is_contiguous() and valid_mask.is_contiguous():
+        out = torch.empty_like(pos)
+        _sgf_gist_frame_pos_kernel[(h_kv,)](
+            pos,
+            valid_mask,
+            out,
+            cap,
+            l_f,
+            g_far,
+            g_near,
+            wb,
+            BLOCK_C=block_c,
+            num_warps=4,
+        )
+        return out
 
     # 1. Normalized true-age projection
     n_valid = valid_mask.sum(dim=-1, keepdim=True)  # [H_kv, 1]
@@ -687,6 +764,24 @@ class SGFFieldLayer:
             self.pos.zero_()
             self.topic_id.zero_()
             self.valid_mask.fill_(False)
+        if (
+            device.type == "cuda"
+            and block_c_pow2 <= 1024
+            and block_c_pow2 not in _WARMED_FRAME_POS_KERNELS
+        ):
+            _WARMED_FRAME_POS_KERNELS.add(block_c_pow2)
+            _sgf_gist_frame_pos_kernel[(h,)](
+                self.pos,
+                self.valid_mask,
+                self._nn_cost_buf,
+                c,
+                2048.0,
+                0.0,
+                512.0,
+                512.0,
+                BLOCK_C=block_c_pow2,
+                num_warps=4,
+            )
 
     def resident_bytes(self) -> int:
         """Total bytes of all pre-allocated resident tensors in this layer."""

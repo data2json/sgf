@@ -59,6 +59,60 @@ except ImportError:
 _LAST_META_CACHE: tuple[Any, list[str], list[int], list[int | None]] | None = None
 _WARMED_DEC_TAIL_KERNELS: set[tuple[int, int, torch.dtype]] = set()
 _WARMED_ATTN_MONO_KERNELS: set[tuple[int, int, int, int, torch.dtype]] = set()
+_WARMED_GIST_ROPE_KERNELS: set[tuple[int, int, torch.dtype]] = set()
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_gist_rope_and_bias_into_kernel(  # type: ignore[no-untyped-def]
+    Kappa_ptr,
+    GistPos_ptr,
+    Mass_ptr,
+    Valid_ptr,
+    InvFreq_ptr,
+    DstK_ptr,
+    DstB_ptr,
+    stride_dkh,
+    stride_dkn,
+    stride_dbh,
+    cap,
+    HEAD_DIM: tl.constexpr,
+    HALF_ROT: tl.constexpr,
+    BLOCK_C_TILE: tl.constexpr,
+    WRITE_BIAS: tl.constexpr,
+) -> None:
+    pid_c = tl.program_id(0)
+    pid_h = tl.program_id(1)
+
+    offs_half = tl.arange(0, HALF_ROT)
+    offs_d = tl.arange(0, HEAD_DIM)
+    inv_f = tl.load(InvFreq_ptr + offs_half).to(tl.float32)
+
+    for dc in tl.static_range(0, BLOCK_C_TILE):
+        col = pid_c * BLOCK_C_TILE + dc
+        if col < cap:
+            s_idx = pid_h * cap + col
+            src_col = Kappa_ptr + s_idx * HEAD_DIM
+            dst_col = DstK_ptr + pid_h * stride_dkh + col * stride_dkn
+
+            k_full = tl.load(src_col + offs_d)
+            tl.store(dst_col + offs_d, k_full)
+
+            pos = tl.load(GistPos_ptr + s_idx).to(tl.float32)
+            ang = pos * inv_f
+            c1 = tl.cos(ang)
+            s1 = tl.sin(ang)
+            x1 = tl.load(src_col + offs_half).to(tl.float32)
+            x2 = tl.load(src_col + HALF_ROT + offs_half).to(tl.float32)
+            y1 = (x1 * c1 - x2 * s1).to(DstK_ptr.dtype.element_ty)
+            y2 = (x2 * c1 + x1 * s1).to(DstK_ptr.dtype.element_ty)
+            tl.store(dst_col + offs_half, y1)
+            tl.store(dst_col + HALF_ROT + offs_half, y2)
+
+            if WRITE_BIAS:
+                v_ok = tl.load(Valid_ptr + s_idx).to(tl.int1)
+                m_val = tl.maximum(tl.load(Mass_ptr + s_idx).to(tl.float32), 1.0)
+                b_val = tl.where(v_ok, tl.log(m_val), float("-inf"))
+                tl.store(DstB_ptr + pid_h * stride_dbh + col, b_val)
 
 
 @triton.jit  # type: ignore[untyped-decorator]
@@ -407,6 +461,40 @@ class SGFSessionPool:
                 )
             self.dec_meta_gpu.zero_()
             self.dec_bias_buf.fill_(float("-inf"))
+
+        g_warm_key = (head_dim, half_rot, dtype)
+        if (
+            self.device.type == "cuda"
+            and head_dim in (64, 128, 256)
+            and half_rot in (16, 32, 64, 128)
+            and g_warm_key not in _WARMED_GIST_ROPE_KERNELS
+        ):
+            _WARMED_GIST_ROPE_KERNELS.add(g_warm_key)
+            c_w = self.sgf_config.well_capacity
+            dummy_pos = torch.zeros((num_kv_heads, c_w), dtype=torch.float32, device=self.device)
+            dummy_valid = torch.zeros((num_kv_heads, c_w), dtype=torch.bool, device=self.device)
+            dk_slice = self.dec_k_buf[0, :, :c_w, :]
+            db_slice = self.dec_bias_buf[0, :, :c_w]
+            for wb_flag in (False, True):
+                _sgf_gist_rope_and_bias_into_kernel[(triton.cdiv(c_w, 4), num_kv_heads)](
+                    dk_slice,
+                    dummy_pos,
+                    dummy_pos,
+                    dummy_valid,
+                    self.inv_freq,
+                    dk_slice,
+                    db_slice,
+                    dk_slice.stride(0),
+                    dk_slice.stride(1),
+                    db_slice.stride(0),
+                    c_w,
+                    HEAD_DIM=head_dim,
+                    HALF_ROT=half_rot,
+                    BLOCK_C_TILE=4,
+                    WRITE_BIAS=wb_flag,
+                    num_warps=4,
+                )
+            self.dec_bias_buf.fill_(float("-inf"))
         self._layers: OrderedDict[tuple[int, str], SGFFieldLayer] = OrderedDict()
         self._free_layers: list[SGFFieldLayer] = []
         # Cached gist RoPE + bias keyed by (layer_idx, req_id) -> (version, cached_L, k_rot, b)
@@ -511,6 +599,47 @@ class SGFSessionPool:
         if rdim == x.shape[-1]:
             return rotated
         return torch.cat((rotated, x[..., rdim:]), dim=-1)
+
+    def write_gist_rope_into(
+        self,
+        ly: SGFFieldLayer,
+        dst_k: Tensor,
+        dst_b: Tensor | None = None,
+    ) -> None:
+        """Compute gist frame positions and write rotated `kappa` (and optional bias) in-place."""
+        gist_pos = ly.get_gist_frame_positions()
+        half_rot = self.rotary_dim // 2
+        c = self.sgf_config.well_capacity
+        if (
+            self.device.type == "cuda"
+            and self.head_dim in (64, 128, 256)
+            and half_rot in (16, 32, 64, 128)
+            and dst_k.stride(-1) == 1
+        ):
+            write_b = dst_b is not None
+            b_t = dst_b if dst_b is not None else self.dec_bias_buf[0, :, :c]
+            _sgf_gist_rope_and_bias_into_kernel[(triton.cdiv(c, 4), self.num_kv_heads)](
+                ly.kappa,
+                gist_pos,
+                ly.mass,
+                ly.valid_mask,
+                self.inv_freq,
+                dst_k,
+                b_t,
+                dst_k.stride(0),
+                dst_k.stride(1),
+                b_t.stride(0),
+                c,
+                HEAD_DIM=self.head_dim,
+                HALF_ROT=half_rot,
+                BLOCK_C_TILE=4,
+                WRITE_BIAS=write_b,
+                num_warps=4,
+            )
+            return
+        dst_k.copy_(self.apply_rope_bounded_float(ly.kappa, gist_pos))
+        if dst_b is not None:
+            dst_b.copy_(ly.get_gist_logit_bias())
 
     def apply_rope_inplace_int(self, buf: Tensor, start: int, length: int) -> None:
         """Apply forward RoPE in-place on `buf[..., :rotary_dim]` for `[start..start+length-1]`."""
@@ -1652,9 +1781,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                         and owner[4] == ly.total_tokens
                     ):
                         if bounded_i and (ly.total_tokens - owner[3]) >= 8:
-                            gist_pos = ly.get_gist_frame_positions()
-                            k_gist_rot = self.pool.apply_rope_bounded_float(ly.kappa, gist_pos)
-                            dec_k[i, :, g_off:g_end, :].copy_(k_gist_rot)
+                            self.pool.write_gist_rope_into(ly, dec_k[i, :, g_off:g_end, :])
                             self.pool.dec_slot_owner[i] = (
                                 self.layer_idx,
                                 rid,
@@ -1671,11 +1798,9 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                             self.pool.apply_rope_inplace_int(dec_k[i, :, :a0, :], 0, a0)
                             dec_v[i, :, :a0, :].copy_(ly.anchor_v[:, :a0, :])
                             dec_b[i, :, :a0].zero_()
-                        gist_pos = ly.get_gist_frame_positions()
-                        k_gist_rot = self.pool.apply_rope_bounded_float(ly.kappa, gist_pos)
-                        b_gist = ly.get_gist_logit_bias()
-                        dec_k[i, :, g_off:g_end, :].copy_(k_gist_rot)
-                        dec_b[i, :, g_off:g_end].copy_(b_gist)
+                        self.pool.write_gist_rope_into(
+                            ly, dec_k[i, :, g_off:g_end, :], dec_b[i, :, g_off:g_end]
+                        )
                         dec_v[i, :, g_off:g_end, :].copy_(ly.nu)
 
                         t_off = 0
@@ -1821,11 +1946,11 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                         self.pool.dec_tail_pos[i, :w0].copy_(
                             self.pool.dec_tail_pos[i, b_max:new_tail].clone()
                         )
-                        gist_pos = ly.get_gist_frame_positions()
-                        k_gist_rot = self.pool.apply_rope_bounded_float(ly.kappa, gist_pos)
-                        b_gist = ly.get_gist_logit_bias()
-                        self.pool.dec_k_buf[i, :, g_off:g_end, :].copy_(k_gist_rot)
-                        self.pool.dec_bias_buf[i, :, g_off:g_end].copy_(b_gist)
+                        self.pool.write_gist_rope_into(
+                            ly,
+                            self.pool.dec_k_buf[i, :, g_off:g_end, :],
+                            self.pool.dec_bias_buf[i, :, g_off:g_end],
+                        )
                         self.pool.dec_v_buf[i, :, g_off:g_end, :].copy_(ly.nu)
                         self.pool.dec_slot_owner[i] = (
                             self.layer_idx,
