@@ -17,6 +17,7 @@ Provides:
 
 from __future__ import annotations
 
+import logging
 import os
 from collections import OrderedDict
 from dataclasses import replace
@@ -33,6 +34,8 @@ from sgf.config import SGFConfig
 from sgf.field import SGFFieldLayer
 from sgf.rope import _rotate_half, apply_rope_pos, invert_rope_pos
 from sgf.triton_attn import sgf_triton_attention
+
+logger = logging.getLogger(__name__)
 
 try:
     from vllm.v1.attention.backends.registry import (
@@ -1046,6 +1049,13 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 from vllm.config import get_current_vllm_config
 
                 vcfg = get_current_vllm_config()
+                cache_cfg = getattr(vcfg, "cache_config", None)
+                if cache_cfg is not None and getattr(cache_cfg, "enable_prefix_caching", False):
+                    raise ValueError(
+                        "SGFAttentionBackend requires --no-enable-prefix-caching "
+                        "(enable_prefix_caching=False) because prefix-cache hits skip "
+                        "past-token ingestion into SGF wells."
+                    )
                 hf_tc = getattr(
                     vcfg.model_config,
                     "hf_text_config",
@@ -1053,7 +1063,12 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 )
                 if hf_tc is not None:
                     inv_freq = _build_default_inv_freq(hf_tc, dev)
-            except (ImportError, AttributeError, RuntimeError, AssertionError):
+            except (ImportError, AttributeError, RuntimeError, AssertionError) as exc:
+                logger.warning(
+                    "SGFAttentionImpl could not read vLLM config (%s); "
+                    "falling back to default RoPE base 10,000,000.",
+                    exc,
+                )
                 inv_freq = None
             if inv_freq is None:
                 rotary_dim = max(32, head_size // 4)
@@ -2555,8 +2570,13 @@ class SGFAttentionBackend(_VLLMAttentionBackend):  # type: ignore[misc]
             vcfg = get_current_vllm_config()
             if vcfg is not None and getattr(vcfg, "model_config", None) is not None:
                 cls._cached_max_model_len = int(vcfg.model_config.max_model_len)
-        except (ImportError, AttributeError, RuntimeError, AssertionError):
-            pass
+        except (ImportError, AttributeError, RuntimeError, AssertionError) as exc:
+            logger.warning(
+                "SGFAttentionBackend.customize_spec could not read vLLM config (%s); "
+                "using cached max_model_len=%d.",
+                exc,
+                cls._cached_max_model_len,
+            )
         max_len = max(4096, cls._cached_max_model_len)
         # Scale dummy page bytes inversely with max_model_len (16..1024 B/tok vs 2048 B/tok default)
         scaled_bytes = max(16, min(1024, ((1024 * 8192) // max_len // 16) * 16))
