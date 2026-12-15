@@ -7,13 +7,22 @@ from sgf.orbital_recall import OrbitalRecall
 from sgf.orbital_store import OrbitalRecord, OrbitalStore
 from sgf.rope import apply_rope_pos, composed_rope_shift, invert_rope_pos
 from sgf.runner import SGFRunner, TurnResult
+from sgf.trl_grpo import (
+    EnvStepResult,
+    SGFGRPORolloutConfig,
+    SGFGRPORolloutWrapper,
+    make_env_reward_func,
+)
 
 __all__ = [
+    "EnvStepResult",
     "OrbitalRecall",
     "OrbitalRecord",
     "OrbitalStore",
     "SGFCache",
     "SGFConfig",
+    "SGFGRPORolloutConfig",
+    "SGFGRPORolloutWrapper",
     "SGFHeuristicsConfig",
     "SGFFieldLayer",
     "SGFRunner",
@@ -24,4 +33,5 @@ __all__ = [
     "compute_gist_frame_positions",
     "get_global_layer_indices",
     "invert_rope_pos",
+    "make_env_reward_func",
 ]

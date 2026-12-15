@@ -65,6 +65,37 @@ uv run python scripts/eval_chat_template.py --mode 21k --seed 42
 uv run python scripts/eval_chat_template.py --mode 128k --seed 42
 ```
 
+### TRL `GRPOTrainer` Async Multi-Turn Rollout Wrapper (`SGFGRPORolloutWrapper`)
+
+`src/sgf/trl_grpo.py` provides an in-process async multi-turn `rollout_func` for TRL `GRPOTrainer` (`trl >= 0.23` / `1.15.0+`) that shares `trainer.model` weights directly (zero weight sync), keeps per-episode KV VRAM flat (`~16.6 MB` on `0.8B` / `~44.2 MB` on `4B` using the equal-budget `window_equal_832_orbital` default), steps all `N` rollout environments concurrently with `asyncio`, and cleanly detaches all SGF hooks before TRL's backward pass:
+
+```python
+from trl import GRPOConfig, GRPOTrainer
+from sgf.trl_grpo import (
+    EnvStepResult,
+    SGFGRPORolloutConfig,
+    SGFGRPORolloutWrapper,
+    make_env_reward_func,
+)
+
+async def my_env_step(episode_idx: int, turn_idx: int, assistant_text: str, prompt) -> EnvStepResult:
+    # Runs concurrently across all episodes in the batch
+    obs, done, reward = await run_tool_async(episode_idx, turn_idx, assistant_text)
+    return EnvStepResult(observation=obs, done=done, reward=reward)
+
+rollout_wrapper = SGFGRPORolloutWrapper(
+    env_step_fn=my_env_step,
+    config=SGFGRPORolloutConfig(max_turns=6, max_new_tokens_per_turn=256),
+)
+trainer = GRPOTrainer(
+    model="Qwen/Qwen3.5-0.8B",
+    args=GRPOConfig(num_generations=4, max_completion_length=1536),
+    train_dataset=dataset,
+    rollout_func=rollout_wrapper,
+    reward_funcs=[make_env_reward_func()],
+)
+```
+
 ### vLLM V1 Backend Plugin (`SGFAttentionBackend` + `SGFVLLMRunner`)
 
 `sgf` registers a vLLM V1 `CUSTOM` attention backend (`sgf.vllm_backend.SGFAttentionBackend`) via `[project.entry-points."vllm.general_plugins"]`:
@@ -107,7 +138,8 @@ vllm bench throughput \
 - `src/sgf/vllm_runner.py` — `SGFVLLMRunner` (serialized Two-Tier vLLM orchestrator with structured-payload Orbital Memory & KV rehydration)
 - `src/sgf/orbital_store.py` — Statement splitter, superseding chains, RAM index/LRU + SQLite WAL
 - `src/sgf/orbital_recall.py` — Stage 1 IDF + 5-hop closure & Stage 2 shared-weight KV rehydration
-- `src/sgf/runner.py` — Continuous cross-chunk surprisal, long-doc chunking, and turn loop
+- `src/sgf/runner.py` — Continuous cross-chunk surprisal, long-doc chunking, logprob decoding, and turn loop
+- `src/sgf/trl_grpo.py` — Async multi-turn TRL `GRPOTrainer` `rollout_func` wrapper (`SGFGRPORolloutWrapper`, `env_mask`, `make_env_reward_func`)
 - `scripts/eval_chat_template.py` — Qwen3.5 chat-template + Instruct sampling evaluation
 - `scripts/bench_long_memory_1m.py` — `1,048,576`-token (`256K → 512K → 1M`) non-repeating prose & `38`-turn SQLite-paged conversational memory suite (writes `benchmarks/long_memory_1m_log.md` & `.json`)
 - `scripts/bench_heldout_recall.py` — Multi-seed 3 × 8 (`24`-trial) `128K` diverse-format regression suite (writes `benchmarks/heldout_recall_log.md` & `.json`)

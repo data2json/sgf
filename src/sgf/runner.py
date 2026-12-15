@@ -68,6 +68,7 @@ class SGFRunner:
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
         db_path: str | Path | None = None,
+        attach_immediately: bool = True,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -91,7 +92,6 @@ class SGFRunner:
             sink_token_lut=sink_lut,
             anchor_target=len(self.anchor_ids),
         )
-        self.cache.attach_to_model(model)
 
         self.store = OrbitalStore(heuristics=self.config.heuristics, db_path=db_path)
         self.recall = OrbitalRecall(heuristics=self.config.heuristics)
@@ -104,13 +104,30 @@ class SGFRunner:
         self._dense_hook_handle: Any = None
         self._capture_hidden: bool = False
         self._captured_hidden: Tensor | None = None
-        if self.config.enable_orbital and self.config.heuristics.enable_dense_retrieval:
+
+        if attach_immediately:
+            self.activate()
+            if self.anchor_ids:
+                self._feed_token_ids(
+                    torch.tensor(self.anchor_ids, dtype=torch.long, device=self.device)
+                )
+
+    def activate(self) -> None:
+        """Attach this runner's SGFCache and dense hidden-state hook to `self.model`."""
+        self.cache.attach_to_model(self.model)
+        if (
+            self.config.enable_orbital
+            and self.config.heuristics.enable_dense_retrieval
+            and self._dense_hook_handle is None
+        ):
             self._attach_dense_hook()
 
-        if self.anchor_ids:
-            self._feed_token_ids(
-                torch.tensor(self.anchor_ids, dtype=torch.long, device=self.device)
-            )
+    def deactivate(self) -> None:
+        """Detach this runner's hooks from `self.model` without closing `self.store`."""
+        if self._dense_hook_handle is not None:
+            self._dense_hook_handle.remove()
+            self._dense_hook_handle = None
+        self.cache.detach()
 
     def _attach_dense_hook(self) -> None:
         """Attach a forward hook to a single late-mid decoder layer for dense embeddings."""
@@ -192,10 +209,7 @@ class SGFRunner:
         return vecs[0] if vecs else None
 
     def close(self) -> None:
-        if self._dense_hook_handle is not None:
-            self._dense_hook_handle.remove()
-            self._dense_hook_handle = None
-        self.cache.detach()
+        self.deactivate()
         self.store.close()
 
     def _feed_token_ids(self, token_ids: Tensor) -> tuple[Tensor, Tensor]:
@@ -309,13 +323,41 @@ class SGFRunner:
         top_k: int = 0,
         presence_penalty: float = 0.0,
         repetition_penalty: float = 1.0,
+        stop_token_ids: set[int] | None = None,
     ) -> str:
         """Autoregressively decode up to `max_new_tokens` with optional sampling & penalties."""
-        if self._prev_last_logit is None:
-            return ""
+        text, _, _ = self.generate_with_logprobs(
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            presence_penalty=presence_penalty,
+            repetition_penalty=repetition_penalty,
+            stop_token_ids=stop_token_ids,
+        )
+        return text
 
+    def generate_with_logprobs(
+        self,
+        max_new_tokens: int = 32,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        presence_penalty: float = 0.0,
+        repetition_penalty: float = 1.0,
+        stop_token_ids: set[int] | None = None,
+    ) -> tuple[str, list[int], list[float]]:
+        """Decode up to `max_new_tokens`, returning `(text, token_ids, token_logprobs)`."""
+        if self._prev_last_logit is None:
+            return "", [], []
+
+        eos_ids: set[int] = set(stop_token_ids) if stop_token_ids is not None else set()
         eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        if eos_id is not None:
+            eos_ids.add(int(eos_id))
+
         generated: list[int] = []
+        gen_logprobs: list[float] = []
         seen: set[int] = set()
         logits = self._prev_last_logit.float().clone()
 
@@ -331,7 +373,9 @@ class SGFRunner:
                     )
 
             if temperature <= 0.0:
+                log_probs = F.log_softmax(logits, dim=-1)
                 next_tok = int(logits.argmax().item())
+                tok_lp = float(log_probs[next_tok].item())
             else:
                 scaled = logits / temperature
                 if top_k > 0 and top_k < scaled.numel():
@@ -346,18 +390,25 @@ class SGFRunner:
                     scaled = scaled.scatter(
                         0, sorted_idx, sorted_logits.masked_fill(remove, float("-inf"))
                     )
-                probs = F.softmax(scaled, dim=-1)
+                log_probs = F.log_softmax(scaled, dim=-1)
+                probs = log_probs.exp()
                 next_tok = int(torch.multinomial(probs, num_samples=1).item())
+                tok_lp = float(log_probs[next_tok].item())
 
-            if eos_id is not None and next_tok == eos_id:
+            if next_tok in eos_ids:
                 break
             generated.append(next_tok)
+            gen_logprobs.append(tok_lp)
             seen.add(next_tok)
             tok_tensor = torch.tensor([next_tok], dtype=torch.long, device=self.device)
             last_logit, _ = self._feed_token_ids(tok_tensor)
             logits = last_logit.float().clone()
 
-        return str(self.tokenizer.decode(generated, skip_special_tokens=True))
+        return (
+            str(self.tokenizer.decode(generated, skip_special_tokens=True)),
+            generated,
+            gen_logprobs,
+        )
 
     def on_user_turn(
         self,
