@@ -1100,7 +1100,7 @@ class SGFFieldLayer:
             active_heads: Optional prefix of heads `<= num_kv_heads` to process.
         """
         m = k_pre.shape[1]
-        if m == 0:
+        if not self.config.enable_gist or m == 0:
             return
         if m > self.config.bridge_size:
             raise ValueError(
@@ -1293,7 +1293,7 @@ class SGFFieldLayer:
     ) -> None:
         """One-shot direct initialization of up to N_wells into an empty layer (zero merge)."""
         m = int(k_pre.shape[1])
-        if m == 0:
+        if not self.config.enable_gist or m == 0:
             return
         h_kv = self.num_kv_heads if active_heads is None else active_heads
         c = self.config.well_capacity

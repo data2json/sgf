@@ -66,6 +66,7 @@ class SGFConfig(BaseModel):
     max_anchor_size: int = Field(default=256, ge=0)
 
     # Feature flags
+    enable_gist: bool = Field(default=True)
     enable_orbital: bool = Field(default=True)
     enable_sink_filter: bool = Field(default=True)
 

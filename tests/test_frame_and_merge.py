@@ -235,3 +235,23 @@ def test_zero_cuda_host_device_syncs() -> None:
             layer.update_monopoly(attn_step)
     finally:
         torch.cuda.set_sync_debug_mode("default")
+
+
+def test_enable_gist_false_leaves_wells_empty() -> None:
+    """enable_gist=False drops evicted tokens instead of populating gist wells."""
+    cfg = SGFConfig(n_wells=16, bridge_size=4, enable_gist=False)
+    layer = SGFFieldLayer(
+        num_kv_heads=2,
+        head_dim=32,
+        config=cfg,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    k = torch.randn(2, 4, 32, dtype=torch.float32)
+    v = torch.randn(2, 4, 32, dtype=torch.float32)
+    p = torch.arange(4, dtype=torch.float32)
+    layer.bulk_init_wells(k, v, p)
+    layer.absorb_tokens(k, v, p)
+    assert not bool(layer.valid_mask.any())
+    bias = layer.get_gist_logit_bias()
+    assert bool(torch.isneginf(bias).all())
