@@ -1,8 +1,9 @@
-"""Untuned multi-seed held-out recall benchmark across diverse natural-prose formats.
+"""Multi-seed diverse-format orbital recall regression benchmark (`128K` tokens x 3 seeds).
 
-Designed as an out-of-sample generalization check (`3 seeds x 8 probe categories = 24 trials`
-at `131,072` tokens/seed on `Qwen/Qwen3.5-0.8B`) using phrasing and background prose disjoint
-from `bench_long_memory_1m.py` and `bench_vllm_recall.py`:
+Originally created as an untuned held-out set on `a12ae35` (initial pre-fix score: `18/24` /
+`75.0%`), where it uncovered two bugs (EOF summary live-window filtering and trailing `.` on
+assignment RHS) fixed in `7afe1f1`. Now maintained as a regression suite (`3 seeds x 8 formats
+= 24 trials` at `131,072` tokens/seed on `Qwen/Qwen3.5-0.8B`):
 
 1. `prose_verb_fact` — Narrative verb sentence (`sealed crate <X>`), no `=` or `is`.
 2. `uuid_hex_serial` — Hyphenated hex certificate serial embedded in narrative prose.
@@ -528,16 +529,17 @@ def _write_reports(all_rows: list[dict[str, Any]], seeds: list[int], ctx_len: in
     json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     md = [
-        "# Untuned Multi-Seed Held-Out Orbital Recall Benchmark (`128K` Tokens × 3 Seeds)",
+        "# Multi-Seed Diverse-Format Orbital Recall Regression Benchmark (`128K` Tokens × 3 Seeds)",
         "",
         f"- **Timestamp:** {ts}",
         f"- **Git commit:** `{rev}`",
         "- **Model & Hardware:** `Qwen/Qwen3.5-0.8B` (`bfloat16`, greedy `temperature=0.0`) "
         "on NVIDIA RTX 4090",
-        f"- **Protocol:** `{len(seeds)}` seeds (`{seeds}`) × `{len(categories)}` held-out probe "
+        f"- **Protocol:** `{len(seeds)}` seeds (`{seeds}`) × `{len(categories)}` diverse probe "
         f"formats = **`{n_tot}` trials** at `{ctx_len:,}` tokens/seed on a disjoint archive "
-        "prose corpus with randomized insertion depths and target values (zero retrieval tuning "
-        "against these templates)",
+        "prose corpus with randomized insertion depths and target values. Originally run untuned "
+        "on `a12ae35` (`18/24` / `75.0%`), where it exposed EOF summary live-window filtering and "
+        "assignment-RHS punctuation bugs fixed in `7afe1f1`; now tracked as a regression suite.",
         f"- **Aggregate Results:** **`{n_hit}/{n_tot}` (`{n_hit / n_tot:.1%}`)** "
         f"`orbital_recall_hit_rate`, **`{n_match}/{n_tot}` (`{n_match / n_tot:.1%}`)** "
         "`end_to_end_accuracy`",
