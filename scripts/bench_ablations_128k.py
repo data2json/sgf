@@ -891,8 +891,18 @@ def _eval_ppl_mode(
     stock_cache: DynamicCache | None = None
     if mode == "stock_full_attn":
         stock_cache = DynamicCache(config=model.config)
-    elif mode in ("sgf_gist_on", "window_only"):
-        cfg = SGFConfig(enable_gist=(mode == "sgf_gist_on"), enable_orbital=False)
+    elif mode in ("sgf_gist_on", "window_only", "window_equal_832"):
+        if mode == "window_equal_832":
+            cfg = SGFConfig(
+                n_wells=1,
+                recalled_max=0,
+                bridge_size=64,
+                window_size=768,
+                enable_gist=False,
+                enable_orbital=False,
+            )
+        else:
+            cfg = SGFConfig(enable_gist=(mode == "sgf_gist_on"), enable_orbital=False)
         sink_lut = _build_default_sink_lut(tokenizer, model.config, device)
         sgf_cache = SGFCache(
             model_config=model.config,
@@ -1014,7 +1024,7 @@ def run_suite_b(model: Any, tokenizer: Any, device: torch.device) -> list[PPLRes
     results: list[PPLResult] = []
     for name, ids in corpora:
         print(f"\nCorpus: {name} ({len(ids):,} real non-repeating tokens)")
-        for mode in ("stock_full_attn", "sgf_gist_on", "window_only"):
+        for mode in ("stock_full_attn", "sgf_gist_on", "window_equal_832", "window_only"):
             results.append(_eval_ppl_mode(model, tokenizer, name, ids, mode, device))
     return results
 
