@@ -147,7 +147,7 @@ class SGFCache(DynamicCache):
         self.batch_total_tokens: list[int] = [0] * self.num_episodes
         self.batch_recalled_len: list[int] = [0] * self.num_episodes
         self._active_batch_indices: list[int] | None = None
-        self._pending_valid_lens: list[int] | None = None
+        self._pending_pad_lefts: list[int] | None = None
         self._pending_token_ids: Tensor | None = None
         self._last_q_probe: dict[int, Tensor] = {}
         self._last_mask_row: dict[int, Tensor] = {}
@@ -200,11 +200,11 @@ class SGFCache(DynamicCache):
     def set_active_batch(
         self,
         active_indices: list[int] | None = None,
-        valid_lens: list[int] | None = None,
+        pad_lefts: list[int] | None = None,
     ) -> None:
-        """Configure active episode indices and per-row unpadded token lengths for the next pass."""
+        """Configure active episode indices and per-row left-pad counts for the next pass."""
         self._active_batch_indices = active_indices
-        self._pending_valid_lens = valid_lens
+        self._pending_pad_lefts = pad_lefts
 
     def _get_active_indices(self, b_cur: int) -> list[int]:
         if self._active_batch_indices is not None:
@@ -524,7 +524,7 @@ class SGFCache(DynamicCache):
         q_len = int(key_states.shape[2])
 
         # Fast path for single-episode batch_size=1 (zero overhead vs original)
-        if b_cur == 1 and self._active_batch_indices is None and self._pending_valid_lens is None:
+        if b_cur == 1 and self._active_batch_indices is None and self._pending_pad_lefts is None:
             layer = self.field_layers[layer_idx]
             q_start = self.get_seq_length(layer_idx)
             q_pos = torch.arange(q_start, q_start + q_len, device=self.device, dtype=torch.float32)
@@ -580,7 +580,7 @@ class SGFCache(DynamicCache):
             raise ValueError(
                 f"SGFCache active_indices length {len(active)} != key_states batch {b_cur}"
             )
-        valid_lens = self._pending_valid_lens or [q_len] * b_cur
+        pad_lefts = self._pending_pad_lefts or [0] * b_cur
 
         c = self.sgf_config.well_capacity
         prefix_lens = [
@@ -633,23 +633,24 @@ class SGFCache(DynamicCache):
                 )
                 layer_ep.update_monopoly(step_gist_attn)
 
-            vlen = min(int(valid_lens[row_i]), q_len)
+            pad_left_q = max(0, min(int(pad_lefts[row_i]), q_len))
+            vlen = q_len - pad_left_q
             if vlen > 0:
                 q_start_ep = self.get_seq_length_for(ep)
                 q_pos_i = torch.arange(
                     q_start_ep, q_start_ep + vlen, device=self.device, dtype=torch.float32
                 )
-                k_pre_i = invert_rope_pos(k_cur_i[:, :vlen, :], q_pos_i, self.inv_freq)
+                k_pre_i = invert_rope_pos(k_cur_i[:, pad_left_q:, :], q_pos_i, self.inv_freq)
                 tids_i: Tensor | None = None
                 if self._pending_token_ids is not None:
                     if self._pending_token_ids.ndim == 2:
-                        tids_i = self._pending_token_ids[row_i, :vlen]
+                        tids_i = self._pending_token_ids[row_i, pad_left_q:]
                     else:
-                        tids_i = self._pending_token_ids[:vlen]
+                        tids_i = self._pending_token_ids[pad_left_q:]
                 self._ingest_tokens(
                     layer=layer_ep,
                     k_pre=k_pre_i,
-                    v=v_cur_i[:, :vlen, :],
+                    v=v_cur_i[:, pad_left_q:, :],
                     start_true_pos=self.batch_total_tokens[ep],
                     token_ids=tids_i,
                 )
@@ -703,6 +704,15 @@ class SGFCache(DynamicCache):
             )
             mask[:, :, :, prefix_max:] = causal_upper.unsqueeze(0).unsqueeze(0)
 
+        if self._pending_pad_lefts is not None:
+            for row_i in range(b_cur):
+                pad_left_q = max(0, min(int(self._pending_pad_lefts[row_i]), q_len))
+                if pad_left_q > 0:
+                    # Real queries [pad_left_q:] must not attend to leading pad keys
+                    mask[row_i, :, pad_left_q:, prefix_max : prefix_max + pad_left_q] = float(
+                        "-inf"
+                    )
+
         return mask
 
     def build_slot_bias(self, layer_idx: int, q_len: int, batch_size: int = 1) -> Tensor:
@@ -739,6 +749,10 @@ class SGFCache(DynamicCache):
                 view[row_i, :, :pad_left] = float("-inf")
             g_start = pad_left + layer.anchor_len
             view[row_i, :, g_start : g_start + c].copy_(layer.get_gist_logit_bias())
+            if self._pending_pad_lefts is not None:
+                pad_left_q = max(0, min(int(self._pending_pad_lefts[row_i]), q_len))
+                if pad_left_q > 0:
+                    view[row_i, :, prefix_max : prefix_max + pad_left_q] = float("-inf")
         return view
 
     def attach_to_model(self, model: nn.Module) -> list[RemovableHandle]:
@@ -850,8 +864,14 @@ class SGFCache(DynamicCache):
                         active = self._get_active_indices(b_cur)
                         q_rotated = torch.empty_like(q_last)
                         for row_i, ep in enumerate(active):
+                            pad_left_q = (
+                                max(0, min(int(self._pending_pad_lefts[row_i]), q_len))
+                                if self._pending_pad_lefts is not None
+                                else 0
+                            )
+                            vlen_i = max(q_len - pad_left_q, 1)
                             q_pos_i = torch.tensor(
-                                [self.get_seq_length_for(ep) + q_len - 1],
+                                [self.get_seq_length_for(ep) + vlen_i - 1],
                                 device=self.device,
                                 dtype=torch.float32,
                             )

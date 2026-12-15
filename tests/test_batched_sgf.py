@@ -213,7 +213,12 @@ def test_qwen35_08b_batched_vs_single_parity() -> None:
         "<|im_start|>assistant\n<think>\n\n</think>\n\n",
         "<|im_start|>user\nName the capital of France in one word.<|im_end|>\n"
         "<|im_start|>assistant\n<think>\n\n</think>\n\n",
-        "<|im_start|>user\nStation Vega-9 has code 48151. What is Vega-9's code?<|im_end|>\n"
+        "<|im_start|>user\n"
+        "Background note: The regional telemetry relay operates across twelve coastal sectors "
+        "with periodic calibration checks every six hours during winter storm seasons. "
+        "All archived logs from sectors one through nine are stored in the northern vault. "
+        "Station Vega-9 has emergency verification code 48151. "
+        "Please ignore the background note and answer directly: What is Vega-9's code?<|im_end|>\n"
         "<|im_start|>assistant\n<think>\n\n</think>\n\n",
         "<|im_start|>user\nReply with the word OK.<|im_end|>\n"
         "<|im_start|>assistant\n<think>\n\n</think>\n\n",

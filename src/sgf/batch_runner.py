@@ -6,6 +6,7 @@ batched `SGFCache(batch_size=B)` while keeping each episode's `OrbitalStore` iso
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 import torch
@@ -63,6 +64,11 @@ class SGFBatchRunner:
         self._dense_hook_handle: Any = None
         self._capture_hidden: bool = False
         self._captured_hidden: Tensor | None = None
+        try:
+            sig = inspect.signature(self.model.forward)
+            self._supports_logits_to_keep: bool = "logits_to_keep" in sig.parameters
+        except (TypeError, ValueError):
+            self._supports_logits_to_keep = False
 
         self.activate()
 
@@ -150,22 +156,44 @@ class SGFBatchRunner:
         if saved is None:
             return
         idx_t = torch.tensor(active_indices, dtype=torch.long, device=self.device)
+        b_act = len(active_indices)
         with torch.inference_mode():
-            for l_idx, st in saved.items():
-                lo: Any = self.cache.layers[l_idx]
+            for l_idx, layer_obj in enumerate(self.cache.layers):
+                if l_idx in self.cache.field_layers:
+                    continue
+                lo: Any = layer_obj
+                st = saved.get(l_idx, {})
+                saved_conv: dict[Any, Any] = st.get("conv", {})
+                saved_rec: dict[Any, Any] = st.get("rec", {})
                 c_states = getattr(lo, "conv_states", None)
                 r_states = getattr(lo, "recurrent_states", None)
                 if c_states:
-                    for k, full_v in st["conv"].items():
-                        if isinstance(full_v, Tensor) and full_v.shape[0] == self.batch_size:
-                            full_v = full_v.clone()
-                            full_v.index_copy_(0, idx_t, c_states[k])
+                    for k, cur_v in list(c_states.items()):
+                        if isinstance(cur_v, Tensor) and cur_v.shape[0] == b_act:
+                            prev = saved_conv.get(k)
+                            if isinstance(prev, Tensor) and prev.shape[0] == self.batch_size:
+                                full_v = prev.clone()
+                            else:
+                                full_v = torch.zeros(
+                                    (self.batch_size, *cur_v.shape[1:]),
+                                    dtype=cur_v.dtype,
+                                    device=cur_v.device,
+                                )
+                            full_v.index_copy_(0, idx_t, cur_v)
                             c_states[k] = full_v
                 if r_states:
-                    for k, full_v in st["rec"].items():
-                        if isinstance(full_v, Tensor) and full_v.shape[0] == self.batch_size:
-                            full_v = full_v.clone()
-                            full_v.index_copy_(0, idx_t, r_states[k])
+                    for k, cur_v in list(r_states.items()):
+                        if isinstance(cur_v, Tensor) and cur_v.shape[0] == b_act:
+                            prev = saved_rec.get(k)
+                            if isinstance(prev, Tensor) and prev.shape[0] == self.batch_size:
+                                full_v = prev.clone()
+                            else:
+                                full_v = torch.zeros(
+                                    (self.batch_size, *cur_v.shape[1:]),
+                                    dtype=cur_v.dtype,
+                                    device=cur_v.device,
+                                )
+                            full_v.index_copy_(0, idx_t, cur_v)
                             r_states[k] = full_v
 
     def encode_texts_embeddings(self, texts: list[str]) -> list[Tensor]:
@@ -196,7 +224,14 @@ class SGFBatchRunner:
         self._capture_hidden = True
         try:
             with torch.inference_mode():
-                _ = self.model(input_ids=inp, attention_mask=attn_mask, use_cache=False)
+                fwd_kwargs: dict[str, Any] = {
+                    "input_ids": inp,
+                    "attention_mask": attn_mask,
+                    "use_cache": False,
+                }
+                if self._supports_logits_to_keep:
+                    fwd_kwargs["logits_to_keep"] = 1
+                _ = self.model(**fwd_kwargs)
             h = self._captured_hidden
         finally:
             self._capture_hidden = False
@@ -218,7 +253,12 @@ class SGFBatchRunner:
         chunk_size: int = 2048,
         ingest_to_store: bool = True,
     ) -> None:
-        """Stream `texts` for `active_indices` in batched right-padded chunks."""
+        """Stream `texts` for `active_indices` in batched left-padded chunks.
+
+        Left-padding ensures every episode ends on its real final token at index
+        `t_max - 1` so `causal_conv1d` / Gated DeltaNet recurrent states are never
+        shifted through trailing zero-padded tokens before autoregressive decode.
+        """
         if not active_indices:
             return
         encoded = [list(self.tokenizer.encode(t, add_special_tokens=False)) for t in texts]
@@ -230,85 +270,102 @@ class SGFBatchRunner:
         if pad_id is None:
             pad_id = getattr(self.tokenizer, "eos_token_id", 0) or 0
 
+        need_full_logits = bool(ingest_to_store and self.config.enable_orbital)
+        # Cap [B_mb, T_max, V] lm_head peak to <= ~1 GB (2048 tokens * 248K vocab * 2B)
+        max_prefill_tokens = 2048 if need_full_logits else 16384
+
         for start in range(0, max_total, chunk_size):
             # Keep only episodes that still have tokens in this chunk
-            sub_rows = [
+            all_sub_rows = [
                 (row_i, ep, encoded[row_i][start : start + chunk_size])
                 for row_i, ep in enumerate(active_indices)
                 if start < len(encoded[row_i])
             ]
-            if not sub_rows:
+            if not all_sub_rows:
                 continue
-            sub_active = [ep for _, ep, _ in sub_rows]
-            sub_seqs = [seq for _, _, seq in sub_rows]
-            valid_lens = [len(seq) for seq in sub_seqs]
-            t_max = max(valid_lens)
-            b_cur = len(sub_active)
 
-            inp = torch.full((b_cur, t_max), int(pad_id), dtype=torch.long, device=self.device)
-            attn_mask = torch.zeros((b_cur, t_max), dtype=torch.long, device=self.device)
-            pos_ids = torch.zeros((b_cur, t_max), dtype=torch.long, device=self.device)
-            true_starts = [self.cache.batch_total_tokens[ep] for ep in sub_active]
+            chunk_t_max = max(len(seq) for _, _, seq in all_sub_rows)
+            mb_size = max(1, max_prefill_tokens // max(chunk_t_max, 1))
+            for mb_start in range(0, len(all_sub_rows), mb_size):
+                sub_rows = all_sub_rows[mb_start : mb_start + mb_size]
+                sub_active = [ep for _, ep, _ in sub_rows]
+                sub_seqs = [seq for _, _, seq in sub_rows]
+                valid_lens = [len(seq) for seq in sub_seqs]
+                t_max = max(valid_lens)
+                pad_lefts = [t_max - vlen for vlen in valid_lens]
+                b_cur = len(sub_active)
 
-            for r_i, (ep, seq) in enumerate(zip(sub_active, sub_seqs, strict=True)):
-                vlen = len(seq)
-                inp[r_i, :vlen] = torch.tensor(seq, dtype=torch.long, device=self.device)
-                attn_mask[r_i, :vlen] = 1
-                q0 = self.cache.get_seq_length_for(ep)
-                pos_ids[r_i, :vlen] = torch.arange(q0, q0 + vlen, device=self.device)
+                inp = torch.full((b_cur, t_max), int(pad_id), dtype=torch.long, device=self.device)
+                attn_mask = torch.zeros((b_cur, t_max), dtype=torch.long, device=self.device)
+                pos_ids = torch.zeros((b_cur, t_max), dtype=torch.long, device=self.device)
+                true_starts = [self.cache.batch_total_tokens[ep] for ep in sub_active]
 
-            want_hs = (
-                ingest_to_store
-                and self.config.enable_orbital
-                and self._dense_hook_handle is not None
-                and self.config.heuristics.enable_dense_retrieval
-            )
-            saved_lin = self._gather_linear_states(sub_active)
-            self.cache.set_active_batch(sub_active, valid_lens=valid_lens)
-            self.cache.set_pending_token_ids(inp)
-            self._captured_hidden = None
-            self._capture_hidden = want_hs
-            try:
-                with torch.inference_mode():
-                    out = self.model(
-                        input_ids=inp,
-                        attention_mask=attn_mask,
-                        position_ids=pos_ids,
-                        past_key_values=self.cache,
-                        use_cache=True,
-                    )
-                    logits_b: Tensor = out.logits  # [B_cur, T_max, V]
-                    hs_b = self._captured_hidden if want_hs else None
-            finally:
-                self._capture_hidden = False
+                for r_i, (ep, seq, pad_l) in enumerate(
+                    zip(sub_active, sub_seqs, pad_lefts, strict=True)
+                ):
+                    vlen = len(seq)
+                    inp[r_i, pad_l:] = torch.tensor(seq, dtype=torch.long, device=self.device)
+                    attn_mask[r_i, pad_l:] = 1
+                    q0 = self.cache.get_seq_length_for(ep)
+                    pos_ids[r_i, pad_l:] = torch.arange(q0, q0 + vlen, device=self.device)
+
+                want_hs = (
+                    need_full_logits
+                    and self._dense_hook_handle is not None
+                    and self.config.heuristics.enable_dense_retrieval
+                )
+                saved_lin = self._gather_linear_states(sub_active)
+                self.cache.set_active_batch(sub_active, pad_lefts=pad_lefts)
+                self.cache.set_pending_token_ids(inp)
                 self._captured_hidden = None
-                self.cache.set_active_batch(None, valid_lens=None)
-                self._scatter_linear_states(sub_active, saved_lin)
+                self._capture_hidden = want_hs
+                try:
+                    with torch.inference_mode():
+                        fwd_kwargs: dict[str, Any] = {
+                            "input_ids": inp,
+                            "attention_mask": attn_mask,
+                            "position_ids": pos_ids,
+                            "past_key_values": self.cache,
+                            "use_cache": True,
+                        }
+                        if not need_full_logits and self._supports_logits_to_keep:
+                            fwd_kwargs["logits_to_keep"] = 1
+                        out = self.model(**fwd_kwargs)
+                        logits_b: Tensor = out.logits  # [B_cur, T_max or 1, V]
+                        hs_b = self._captured_hidden if want_hs else None
+                finally:
+                    self._capture_hidden = False
+                    self._captured_hidden = None
+                    self.cache.set_active_batch(None, pad_lefts=None)
+                    self._scatter_linear_states(sub_active, saved_lin)
 
-            # Per-episode surprisals + orbital admission + batched pos=0 embeddings
-            all_admitted: list[tuple[int, Any]] = []
-            for r_i, (ep, seq, vlen) in enumerate(
-                zip(sub_active, sub_seqs, valid_lens, strict=True)
-            ):
-                logits_i = logits_b[r_i, :vlen]
-                tok_i = inp[r_i, :vlen]
-                surp = torch.zeros((vlen,), dtype=torch.float32, device=self.device)
-                prev_l = self._prev_last_logits[ep]
-                if prev_l is not None:
-                    surp[0] = F.cross_entropy(
-                        prev_l.float().unsqueeze(0), tok_i[0:1], reduction="none"
-                    )[0]
-                if vlen > 1:
-                    for s in range(0, vlen - 1, 256):
-                        e = min(s + 256, vlen - 1)
-                        surp[s + 1 : e + 1] = F.cross_entropy(
-                            logits_i[s:e].float(), tok_i[s + 1 : e + 1], reduction="none"
-                        )
-                self._prev_last_logits[ep] = logits_i[-1].detach().clone()
+                # Per-episode surprisals + orbital admission + batched pos=0 embeddings
+                all_admitted: list[tuple[int, Any]] = []
+                for r_i, (ep, seq, vlen, pad_l) in enumerate(
+                    zip(sub_active, sub_seqs, valid_lens, pad_lefts, strict=True)
+                ):
+                    if not need_full_logits:
+                        self._prev_last_logits[ep] = logits_b[r_i, -1].detach().clone()
+                        continue
 
-                if ingest_to_store and self.config.enable_orbital:
+                    logits_i = logits_b[r_i, pad_l:]
+                    tok_i = inp[r_i, pad_l:]
+                    surp = torch.zeros((vlen,), dtype=torch.float32, device=self.device)
+                    prev_l = self._prev_last_logits[ep]
+                    if prev_l is not None:
+                        surp[0] = F.cross_entropy(
+                            prev_l.float().unsqueeze(0), tok_i[0:1], reduction="none"
+                        )[0]
+                    if vlen > 1:
+                        for s in range(0, vlen - 1, 256):
+                            e = min(s + 256, vlen - 1)
+                            surp[s + 1 : e + 1] = F.cross_entropy(
+                                logits_i[s:e].float(), tok_i[s + 1 : e + 1], reduction="none"
+                            )
+                    self._prev_last_logits[ep] = logits_i[-1].detach().clone()
+
                     chunk_text = str(self.tokenizer.decode(seq, skip_special_tokens=True))
-                    hs_i = hs_b[r_i, :vlen] if (hs_b is not None and hs_b.ndim == 3) else None
+                    hs_i = hs_b[r_i, pad_l:] if (hs_b is not None and hs_b.ndim == 3) else None
                     admitted = self.stores[ep].ingest_text(
                         text=chunk_text,
                         token_surprisals=surp,
@@ -325,12 +382,12 @@ class SGFBatchRunner:
                         -1024:
                     ]
 
-            if all_admitted and want_hs:
-                clean_vecs = self.encode_texts_embeddings(
-                    [rec.statement_text for _, rec in all_admitted]
-                )
-                for (ep, rec), vec in zip(all_admitted, clean_vecs, strict=True):
-                    self.stores[ep].add_embedding(rec.record_id, vec)
+                if all_admitted and want_hs:
+                    clean_vecs = self.encode_texts_embeddings(
+                        [rec.statement_text for _, rec in all_admitted]
+                    )
+                    for (ep, rec), vec in zip(all_admitted, clean_vecs, strict=True):
+                        self.stores[ep].add_embedding(rec.record_id, vec)
 
     def recall_batch(self, queries: list[str], active_indices: list[int]) -> list[int]:
         """Run batched dense+lexical Stage 1 & Stage 2 KV rehydration for `active_indices`."""
@@ -467,7 +524,7 @@ class SGFBatchRunner:
                 device=self.device,
             )
             saved_lin = self._gather_linear_states(live_eps)
-            self.cache.set_active_batch(live_eps, valid_lens=[1] * len(live_eps))
+            self.cache.set_active_batch(live_eps, pad_lefts=[0] * len(live_eps))
             self.cache.set_pending_token_ids(inp)
             try:
                 with torch.inference_mode():
@@ -479,7 +536,7 @@ class SGFBatchRunner:
                     )
                     logits_step: Tensor = out.logits[:, -1, :]  # [B_live, V]
             finally:
-                self.cache.set_active_batch(None, valid_lens=None)
+                self.cache.set_active_batch(None, pad_lefts=None)
                 self._scatter_linear_states(live_eps, saved_lin)
 
             for k_i, ep in enumerate(live_eps):
