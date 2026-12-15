@@ -7,7 +7,7 @@ Clean-room PyTorch implementation of **Semantic Gravity Fields (SGF)** for fixed
 ## Highlights (`Qwen/Qwen3.5-0.8B` on RTX 4090)
 
 - **Hybrid-aware caching (`SGFCache`):** Wraps only global `full_attention` layers (`[3, 7, 11, 15, 19, 23]` on `Qwen3.5-0.8B`) and leaves Gated DeltaNet `linear_attention` layers on their native fixed-size recurrent/conv states.
-- **Flat VRAM plateau:** `16.63 MB` resident KV cache across all 6 global layers (`0.000 MB` drift from 11K → 128K in the 128K chat-template run; `±0.5 MB` verified from 8K → 128K in `tests/test_flat_vram.py`).
+- **Flat VRAM plateau (`16K` → `1,048,576` tokens):** `16.63 MB` resident KV cache across all 6 global layers (`-0.014 MB` PyTorch allocated VRAM drift from `16K` → `1,048,576` tokens — **`4.0×`** past `Qwen3.5-0.8B`'s `262,144` native position limit — in `benchmarks/long_memory_1m_log.md`; `±0.5 MB` verified in `tests/test_flat_vram.py`).
 - **Zero prompt injection:** Orbital Memory gates statements by continuous `fp32` prefill surprisal, stores them in a `≤ 4 MB` RAM inverted index + LRU backed by SQLite3 WAL, and rehydrates top candidates back into `[recalled pool]` via unpadded shared-weight prefill from position `0`.
 
 ## Quickstart
@@ -20,6 +20,15 @@ uv run ruff check src tests scripts
 uv run mypy src tests scripts
 uv run pytest -q
 ```
+
+### Reproducing the `1M+` Token & `38`-Turn Long-Memory Suite (`benchmarks/long_memory_1m_log.md`)
+
+```bash
+uv run python scripts/bench_long_memory_1m.py
+```
+
+- **Continuous `1,048,576`-token stream (`256K → 512K → 1M`, `4.0×` past `Qwen3.5-0.8B`'s `262,144` native limit):** Streams `65,536` distinct non-repeating natural-English sentences at **`12,560`–`14,345 tok/s`** with live continuous `fp32` prefill NLL surprisal gating (`4,670` admitted records, `10.2 MB` SQLite WAL), bounded RoPE `q_pos = 1,043`, `16.63 MB` `SGFCache` resident VRAM, and **`-0.014 MB` PyTorch allocated VRAM drift** from `16K` (`1,496.92 MB`) to `1,048,576` tokens (`1,496.90 MB`; `2,952.0 MB` PyTorch peak). Across all 11 milestone probes (`256K`, `512K`, `1M`), **Orbital OFF scores `1/11`** (passing only the live `window` needle `180` tokens back at `L = 1,048,576`), while **Orbital ON achieves `10/10` (`100%`) `orbital_recall_hit_rate` on out-of-window probes and `10/11` (`90.9%`) greedy `end_to_end_accuracy`** (passing needles up to **`1,016,576` tokens ago**, 4-stage `OMEGA111 → … → KAPPA999` superseding updates, and `840K`-span contested 5-hop `W5 → 319042`; on `V5`, all 5 hops rehydrate into `[recalled pool]` (`109` KV tokens) while `0.8B` greedy decoding emits `4` from `V5 = V4`).
+- **`38`-turn SQLite disk-paged conversation (`262,302` cumulative tokens):** `32` discussion turns (`~8K` tok/turn) + `6` live `on_user_turn` query turns under a tight `64 KB` RAM LRU payload cap (`52` records in RAM LRU out of `1,324` records in `3.2 MB` SQLite WAL): **`6/6` (`100%`) exact answer match** with **`6/6` target facts paged back on demand from SQLite** (including Turn-1 facts `254K` tokens / `32` turns ago, 4-stage & 3-stage cross-turn updates, and a cross-turn 5-hop chain `K1..K5 → 763195` spanning Turns `2 → 8 → 15 → 22 → 29`).
 
 ### Reproducing the Chat-Template Runs (`18k` / `21k` / `128k`)
 
@@ -73,6 +82,7 @@ vllm bench throughput \
 - `src/sgf/orbital_recall.py` — Stage 1 IDF + 5-hop closure & Stage 2 shared-weight KV rehydration
 - `src/sgf/runner.py` — Continuous cross-chunk surprisal, long-doc chunking, and turn loop
 - `scripts/eval_chat_template.py` — Qwen3.5 chat-template + Instruct sampling evaluation
+- `scripts/bench_long_memory_1m.py` — `1,048,576`-token (`256K → 512K → 1M`) non-repeating prose & `38`-turn SQLite-paged conversational memory suite (writes `benchmarks/long_memory_1m_log.md` & `.json`)
 - `scripts/bench_vllm_recall.py` — Live vLLM Two-Tier SGF recall & speed benchmark (writes `benchmarks/vllm_recall_log.md`)
 - `scripts/bench_vllm_concurrency.py` — Multi-stream (`1/2/4/8/16/32`) vLLM throughput, recall, VRAM & Host RAM sweep (writes `benchmarks/vllm_concurrency_log.md`)
 - `scripts/bench_vllm_vs_stock_concurrency.py` — Head-to-head `32K` (`1..64` streams) Standard vLLM (`FLASH_ATTN`) vs. SGF (`CUSTOM`) comparison (writes `benchmarks/vllm_vs_stock_concurrency_log.md` & `.json`)
@@ -82,6 +92,7 @@ vllm bench throughput \
 - `benchmarks/vllm_concurrency_log.md` — Logged `1 / 2 / 4 / 8 / 16 / 32`-stream `4K` throughput, recall, VRAM & Host RAM results
 - `benchmarks/vllm_vs_stock_concurrency_log.md` — Logged `1 / 4 / 8 / 16 / 32 / 64`-stream `32K` (`2.1M` tok) Stock vs. SGF streaming results
 - `benchmarks/vllm_resident_capacity_log.md` — Logged `320/320` short-prompt active-batch & `832`-slot pre-allocated pool (`64` active + `768` parked) capacity on RTX 4090
+- `benchmarks/long_memory_1m_log.md` — Logged `1,048,576`-token (`4.0×` native context) flat-VRAM, Orbital OFF vs. ON recall, and `38`-turn SQLite-paged conversational memory results
 - `HILLCLIMB.md` — Detailed GPU kernel & Two-Tier Orbital optimization specification
 - `SPEC.md` — Full clean-room technical specification
 
