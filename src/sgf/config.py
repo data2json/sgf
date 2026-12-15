@@ -40,6 +40,10 @@ class SGFHeuristicsConfig(BaseModel):
 
     # --- 4.3 Two-stage orbital recall ---
     stage1_max_candidates: int = Field(default=16, ge=1)
+    stage1_min_seed_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
+    stage1_hop_seeds: int = Field(default=4, ge=1)
+    stage1_hop_decay: float = Field(default=0.90, gt=0.0, le=1.0)
+    stage1_max_entity_degree: int = Field(default=12, ge=1)
     stage2_attn_weight: float = Field(default=1.0, ge=0.0)
     stage2_idf_weight: float = Field(default=0.35, ge=0.0)
     stage2_recency_weight: float = Field(default=0.10, ge=0.0)

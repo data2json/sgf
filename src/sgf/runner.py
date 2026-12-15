@@ -27,10 +27,7 @@ def _build_default_sink_lut(tokenizer: Any, model_config: Any, device: torch.dev
 
     sink_ids: set[int] = set(int(i) for i in getattr(tokenizer, "all_special_ids", []) if i >= 0)
     for probe in (" ", "\n", "\t", "\r\n", ".", ",", ";", ":", "!", "?"):
-        try:
-            ids = tokenizer.encode(probe, add_special_tokens=False)
-        except Exception:  # noqa: BLE001
-            continue
+        ids = tokenizer.encode(probe, add_special_tokens=False)
         if len(ids) == 1 and ids[0] >= 0:
             sink_ids.add(int(ids[0]))
     return build_sink_token_lut(vocab_size, sorted(sink_ids), device=device)

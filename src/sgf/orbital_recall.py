@@ -112,24 +112,26 @@ class OrbitalRecall:
             return []
 
         m_cap = max_candidates or self.heuristics.stage1_max_candidates
+        h_cfg = self.heuristics
 
-        # Seed with top lexical/entity hits (pruning weak <35%-of-peak single-word noise), then
-        # always run bounded multi-hop expansion so large corpora never starve 5-hop chains.
+        # Seed with top lexical/entity hits (pruning weak single-word noise below configured ratio)
+        # and run bounded multi-hop expansion so large corpora never starve multi-hop chains.
         ranked_seeds = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-        min_seed_score = 0.35 * ranked_seeds[0][1]
+        min_seed_score = h_cfg.stage1_min_seed_ratio * ranked_seeds[0][1]
         selected_scores: dict[int, float] = {
             rid: sc for rid, sc in ranked_seeds[:m_cap] if sc >= min_seed_score
         }
         max_visited = max(m_cap * 8, 64)
+        n_hop_seeds = min(h_cfg.stage1_hop_seeds, len(ranked_seeds))
 
         frontier: set[int] = {
-            rid for rid, _ in ranked_seeds[: min(4, len(ranked_seeds))] if rid in selected_scores
+            rid for rid, _ in ranked_seeds[:n_hop_seeds] if rid in selected_scores
         }
         for hop in range(1, max_hops + 1):
             if not frontier or len(selected_scores) >= max_visited:
                 break
             next_frontier: set[int] = set()
-            decay = 0.90**hop
+            decay = h_cfg.stage1_hop_decay**hop
 
             for rid in sorted(frontier, key=lambda r: selected_scores.get(r, 0.0), reverse=True):
                 meta = store.meta.get(rid)
@@ -160,11 +162,10 @@ class OrbitalRecall:
                         selected_scores[new_nb] = parent_score
                         next_frontier.add(new_nb)
 
-                # 2. Shared entity_keys (resolves multi-hop variable tracking across 1M+ tokens;
-                # skip high-degree category/header words with > 4 postings)
+                # 2. Shared entity_keys (multi-hop variable tracking; skip high-degree hubs)
                 for ent in meta.entity_keys:
                     ent_set = store.entity_index.get(ent)
-                    if not ent_set or len(ent_set) > 4:
+                    if not ent_set or len(ent_set) > h_cfg.stage1_max_entity_degree:
                         continue
                     for nb in ent_set:
                         nb_meta = store.meta.get(nb)
