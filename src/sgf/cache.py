@@ -119,6 +119,7 @@ class SGFCache(DynamicCache):
         dtype: torch.dtype = torch.bfloat16,
         sink_token_lut: Tensor | None = None,
         anchor_target: int = 0,
+        batch_size: int = 1,
     ) -> None:
         tc = _resolve_text_config(model_config)
         super().__init__(config=tc)
@@ -128,6 +129,7 @@ class SGFCache(DynamicCache):
         self.device = torch.device(device)
         self.dtype = dtype
         self.anchor_target = min(anchor_target, self.sgf_config.max_anchor_size)
+        self.num_episodes = max(1, int(batch_size))
 
         self.num_attention_heads: int = int(tc.num_attention_heads)
         self.num_kv_heads: int = int(tc.num_key_value_heads)
@@ -142,6 +144,10 @@ class SGFCache(DynamicCache):
         self.inv_freq: Tensor = _build_default_inv_freq(tc, self.device)
         self.total_tokens: int = 0
         self.recalled_len: int = 0
+        self.batch_total_tokens: list[int] = [0] * self.num_episodes
+        self.batch_recalled_len: list[int] = [0] * self.num_episodes
+        self._active_batch_indices: list[int] | None = None
+        self._pending_valid_lens: list[int] | None = None
         self._pending_token_ids: Tensor | None = None
         self._last_q_probe: dict[int, Tensor] = {}
         self._last_mask_row: dict[int, Tensor] = {}
@@ -165,7 +171,9 @@ class SGFCache(DynamicCache):
         self._slot_bias_bufs: dict[int, Tensor] = (
             {
                 idx: torch.zeros(
-                    (1, self.num_kv_heads, slot_cap), dtype=torch.float32, device=self.device
+                    (self.num_episodes, self.num_kv_heads, slot_cap),
+                    dtype=torch.float32,
+                    device=self.device,
                 )
                 for idx in self.global_layer_indices
             }
@@ -173,41 +181,67 @@ class SGFCache(DynamicCache):
             else {}
         )
 
-        self.field_layers: dict[int, SGFFieldLayer] = {
-            idx: SGFFieldLayer(
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.head_dim,
-                config=self.sgf_config,
-                device=self.device,
-                dtype=self.dtype,
-                sink_token_lut=sink_token_lut,
-            )
-            for idx in self.global_layer_indices
-        }
+        self.batch_field_layers: list[dict[int, SGFFieldLayer]] = [
+            {
+                idx: SGFFieldLayer(
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    config=self.sgf_config,
+                    device=self.device,
+                    dtype=self.dtype,
+                    sink_token_lut=sink_token_lut,
+                )
+                for idx in self.global_layer_indices
+            }
+            for _ in range(self.num_episodes)
+        ]
+        self.field_layers: dict[int, SGFFieldLayer] = self.batch_field_layers[0]
+
+    def set_active_batch(
+        self,
+        active_indices: list[int] | None = None,
+        valid_lens: list[int] | None = None,
+    ) -> None:
+        """Configure active episode indices and per-row unpadded token lengths for the next pass."""
+        self._active_batch_indices = active_indices
+        self._pending_valid_lens = valid_lens
+
+    def _get_active_indices(self, b_cur: int) -> list[int]:
+        if self._active_batch_indices is not None:
+            return self._active_batch_indices
+        return list(range(b_cur))
 
     def set_pending_token_ids(self, token_ids: Tensor | None) -> None:
-        """Provide the current step's 1D token IDs for sink filtering during absorption."""
+        """Provide the current step's 1D `[Q]` or 2D `[B_act, Q]` token IDs for sink filtering."""
         self._pending_token_ids = token_ids
 
-    def clear_recalled_pool(self) -> None:
+    def clear_recalled_pool(self, batch_idx: int | None = None) -> None:
         """Clear the turn-ephemeral `[recalled pool]` across all global layers."""
-        self.recalled_len = 0
-        for layer in self.field_layers.values():
-            layer.recalled_len = 0
+        targets = range(self.num_episodes) if batch_idx is None else (batch_idx,)
+        for b in targets:
+            self.batch_recalled_len[b] = 0
+            for layer in self.batch_field_layers[b].values():
+                layer.recalled_len = 0
+        if batch_idx is None or batch_idx == 0:
+            self.recalled_len = 0
 
-    def set_recalled_pool(self, rehydrated_kv: dict[int, tuple[Tensor, Tensor]]) -> None:
+    def set_recalled_pool(
+        self, rehydrated_kv: dict[int, tuple[Tensor, Tensor]], batch_idx: int = 0
+    ) -> None:
         """Load pre-RoPE `(k_pre, v)` blocks into `[recalled pool]` per global layer.
 
         Args:
             rehydrated_kv: Mapping `layer_idx -> (k_pre, v)` each of shape `[H_kv, R_cur, D_h]`.
+            batch_idx: Episode index in `[0 .. batch_size - 1]`.
         """
         r_max = self.sgf_config.recalled_max
-        self.clear_recalled_pool()
+        self.clear_recalled_pool(batch_idx=batch_idx)
         if r_max == 0:
             return
         max_r = 0
+        layers_b = self.batch_field_layers[batch_idx]
         for layer_idx, (k_pre, v) in rehydrated_kv.items():
-            layer = self.field_layers.get(layer_idx)
+            layer = layers_b.get(layer_idx)
             if layer is None:
                 continue
             r_len = min(int(k_pre.shape[1]), r_max)
@@ -221,22 +255,34 @@ class SGFCache(DynamicCache):
             )
             layer.recalled_len = r_len
             max_r = max(max_r, r_len)
-        self.recalled_len = max_r
+        self.batch_recalled_len[batch_idx] = max_r
+        if batch_idx == 0:
+            self.recalled_len = max_r
 
     def resident_bytes(self) -> int:
-        """Total pre-allocated resident field bytes across all global layers."""
-        return sum(layer.resident_bytes() for layer in self.field_layers.values())
+        """Total pre-allocated resident field bytes across all episodes and global layers."""
+        return sum(
+            layer.resident_bytes()
+            for layers_b in self.batch_field_layers
+            for layer in layers_b.values()
+        )
+
+    def get_seq_length_for(self, batch_idx: int) -> int:
+        """Return bounded query start position for episode `batch_idx`."""
+        cap = self.anchor_target + self.sgf_config.frame_span
+        return min(self.batch_total_tokens[batch_idx] + self.batch_recalled_len[batch_idx], cap)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         """Return bounded query start position for `position_ids` generation (SPEC Sec. 3.4)."""
-        cap = self.anchor_target + self.sgf_config.frame_span
-        return min(self.total_tokens + self.recalled_len, cap)
+        del layer_idx
+        return self.get_seq_length_for(0)
 
     def _build_read_kv(
         self,
         layer: SGFFieldLayer,
         key_cur_post: Tensor,
         val_cur: Tensor,
+        total_tokens: int | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Assemble `[anchor, gist, recalled, bridge, window, current]` with bounded RoPE."""
         k_parts: list[Tensor] = []
@@ -247,7 +293,8 @@ class SGFCache(DynamicCache):
         b = layer.bridge_len
         w = layer.window_len
         s = self.sgf_config.frame_span
-        bounded = (self.total_tokens + r) > (a + s)
+        tot = self.total_tokens if total_tokens is None else total_tokens
+        bounded = (tot + r) > (a + s)
         t_tail = r + b + w
         tail_start = float(a + s - t_tail)
 
@@ -264,7 +311,7 @@ class SGFCache(DynamicCache):
 
         # 3. Recalled pool (always positioned immediately behind bridge)
         if r > 0:
-            r_start = tail_start if bounded else float(max(a, self.total_tokens - b - w))
+            r_start = tail_start if bounded else float(max(a, tot - b - w))
             r_pos = torch.arange(r, device=self.device, dtype=torch.float32) + r_start
             k_parts.append(apply_rope_pos(layer.recalled_k[:, :r, :], r_pos, self.inv_freq))
             v_parts.append(layer.recalled_v[:, :r, :])
@@ -473,105 +520,225 @@ class SGFCache(DynamicCache):
         if layer_idx not in self.field_layers:
             return super().update(key_states, value_states, layer_idx, cache_kwargs=cache_kwargs)
 
-        layer = self.field_layers[layer_idx]
-        if key_states.shape[0] != 1:
-            raise ValueError(f"SGFCache currently requires batch_size=1, got {key_states.shape[0]}")
+        b_cur = int(key_states.shape[0])
+        q_len = int(key_states.shape[2])
 
-        q_len = key_states.shape[2]
-        q_start = self.get_seq_length(layer_idx)
-        q_pos = torch.arange(q_start, q_start + q_len, device=self.device, dtype=torch.float32)
+        # Fast path for single-episode batch_size=1 (zero overhead vs original)
+        if b_cur == 1 and self._active_batch_indices is None and self._pending_valid_lens is None:
+            layer = self.field_layers[layer_idx]
+            q_start = self.get_seq_length(layer_idx)
+            q_pos = torch.arange(q_start, q_start + q_len, device=self.device, dtype=torch.float32)
 
-        k_cur_post = key_states[0]  # [H_kv, Q, D_h]
-        v_cur = value_states[0]
+            k_cur_post = key_states[0]  # [H_kv, Q, D_h]
+            v_cur = value_states[0]
 
-        # 1. Build read KV sequence BEFORE mutating resident state with current tokens
-        k_read, v_read = self._build_read_kv(layer, k_cur_post, v_cur)
+            k_read, v_read = self._build_read_kv(layer, k_cur_post, v_cur)
 
-        # 1b. Lightweight 1-token last-query softmax probe for live attn_ema & monopoly release
+            q_probe = self._last_q_probe.pop(layer_idx, None)
+            mask_row = self._last_mask_row.pop(layer_idx, None)
+            if q_probe is not None and mask_row is not None and self.sgf_config.enable_gist:
+                q_gqa = q_probe.float().view(
+                    1, self.num_kv_heads, self.num_kv_groups, self.head_dim
+                )
+                scores = torch.matmul(q_gqa, k_read.float().transpose(-1, -2)).view(
+                    1, self.num_attention_heads, 1, -1
+                ) / math.sqrt(self.head_dim)
+                scores = scores + mask_row.float()
+                probs = F.softmax(scores, dim=-1)
+                a_len = layer.anchor_len
+                c_len = self.sgf_config.well_capacity
+                gist_probs = probs[0, :, 0, a_len : a_len + c_len]
+                step_gist_attn = gist_probs.view(self.num_kv_heads, self.num_kv_groups, c_len).mean(
+                    dim=1
+                )
+                layer.update_monopoly(step_gist_attn)
+
+            k_pre_cur = invert_rope_pos(k_cur_post, q_pos, self.inv_freq)
+            tids_1d = (
+                self._pending_token_ids[0]
+                if (self._pending_token_ids is not None and self._pending_token_ids.ndim == 2)
+                else self._pending_token_ids
+            )
+            self._ingest_tokens(
+                layer=layer,
+                k_pre=k_pre_cur,
+                v=v_cur,
+                start_true_pos=self.total_tokens,
+                token_ids=tids_1d,
+            )
+
+            if layer_idx == self._last_global_layer:
+                self.total_tokens += q_len
+                self.batch_total_tokens[0] = self.total_tokens
+
+            return k_read, v_read
+
+        # Batched multi-episode path (B_act >= 1): left-pad per-episode prefixes to prefix_max
+        # so the trailing Q current tokens align identically for causal attention across all rows.
+        active = self._get_active_indices(b_cur)
+        if len(active) != b_cur:
+            raise ValueError(
+                f"SGFCache active_indices length {len(active)} != key_states batch {b_cur}"
+            )
+        valid_lens = self._pending_valid_lens or [q_len] * b_cur
+
+        c = self.sgf_config.well_capacity
+        prefix_lens = [
+            self.batch_field_layers[ep][layer_idx].anchor_len
+            + c
+            + self.batch_field_layers[ep][layer_idx].recalled_len
+            + self.batch_field_layers[ep][layer_idx].bridge_len
+            + self.batch_field_layers[ep][layer_idx].window_len
+            for ep in active
+        ]
+        prefix_max = max(prefix_lens)
+        k_total = prefix_max + q_len
+
+        k_read_b = torch.zeros(
+            (b_cur, self.num_kv_heads, k_total, self.head_dim),
+            dtype=key_states.dtype,
+            device=self.device,
+        )
+        v_read_b = torch.zeros_like(k_read_b)
+
         q_probe = self._last_q_probe.pop(layer_idx, None)
         mask_row = self._last_mask_row.pop(layer_idx, None)
-        if q_probe is not None and mask_row is not None:
-            q_gqa = q_probe.float().view(1, self.num_kv_heads, self.num_kv_groups, self.head_dim)
-            scores = torch.matmul(q_gqa, k_read.float().transpose(-1, -2)).view(
-                1, self.num_attention_heads, 1, -1
-            ) / math.sqrt(self.head_dim)
-            scores = scores + mask_row.float()
-            probs = F.softmax(scores, dim=-1)
-            a_len = layer.anchor_len
-            c_len = self.sgf_config.well_capacity
-            gist_probs = probs[0, :, 0, a_len : a_len + c_len]
-            step_gist_attn = gist_probs.view(self.num_kv_heads, self.num_kv_groups, c_len).mean(
-                dim=1
+
+        for row_i, ep in enumerate(active):
+            layer_ep = self.batch_field_layers[ep][layer_idx]
+            k_cur_i = key_states[row_i]  # [H_kv, Q, D_h]
+            v_cur_i = value_states[row_i]
+            k_i, v_i = self._build_read_kv(
+                layer_ep, k_cur_i, v_cur_i, total_tokens=self.batch_total_tokens[ep]
             )
-            layer.update_monopoly(step_gist_attn)
+            pad_left = prefix_max - prefix_lens[row_i]
+            k_read_b[row_i, :, pad_left:, :].copy_(k_i[0])
+            v_read_b[row_i, :, pad_left:, :].copy_(v_i[0])
 
-        # 2. De-rotate current keys to pre-RoPE and ingest into resident tiers
-        k_pre_cur = invert_rope_pos(k_cur_post, q_pos, self.inv_freq)
-        self._ingest_tokens(
-            layer=layer,
-            k_pre=k_pre_cur,
-            v=v_cur,
-            start_true_pos=self.total_tokens,
-            token_ids=self._pending_token_ids,
-        )
+            if q_probe is not None and mask_row is not None and self.sgf_config.enable_gist:
+                q_gqa = (
+                    q_probe[row_i : row_i + 1]
+                    .float()
+                    .view(1, self.num_kv_heads, self.num_kv_groups, self.head_dim)
+                )
+                scores = torch.matmul(
+                    q_gqa, k_read_b[row_i : row_i + 1].float().transpose(-1, -2)
+                ).view(1, self.num_attention_heads, 1, -1) / math.sqrt(self.head_dim)
+                scores = scores + mask_row[row_i : row_i + 1].float()
+                probs = F.softmax(scores, dim=-1)
+                g_start = pad_left + layer_ep.anchor_len
+                gist_probs = probs[0, :, 0, g_start : g_start + c]
+                step_gist_attn = gist_probs.view(self.num_kv_heads, self.num_kv_groups, c).mean(
+                    dim=1
+                )
+                layer_ep.update_monopoly(step_gist_attn)
 
-        # 3. Advance global true token counter once per forward pass (on last global layer)
-        if layer_idx == self._last_global_layer:
-            self.total_tokens += q_len
+            vlen = min(int(valid_lens[row_i]), q_len)
+            if vlen > 0:
+                q_start_ep = self.get_seq_length_for(ep)
+                q_pos_i = torch.arange(
+                    q_start_ep, q_start_ep + vlen, device=self.device, dtype=torch.float32
+                )
+                k_pre_i = invert_rope_pos(k_cur_i[:, :vlen, :], q_pos_i, self.inv_freq)
+                tids_i: Tensor | None = None
+                if self._pending_token_ids is not None:
+                    if self._pending_token_ids.ndim == 2:
+                        tids_i = self._pending_token_ids[row_i, :vlen]
+                    else:
+                        tids_i = self._pending_token_ids[:vlen]
+                self._ingest_tokens(
+                    layer=layer_ep,
+                    k_pre=k_pre_i,
+                    v=v_cur_i[:, :vlen, :],
+                    start_true_pos=self.batch_total_tokens[ep],
+                    token_ids=tids_i,
+                )
 
-        return k_read, v_read
+            if layer_idx == self._last_global_layer:
+                self.batch_total_tokens[ep] += vlen
+                if ep == 0:
+                    self.total_tokens = self.batch_total_tokens[0]
+
+        return k_read_b, v_read_b
 
     def build_attention_bias(
         self,
         layer_idx: int,
         q_len: int,
         dtype: torch.dtype,
+        batch_size: int = 1,
     ) -> Tensor:
-        """Build `[1, H_q, Q, K_total]` additive attention mask with `+ln(M_i)` gist bias."""
-        layer = self.field_layers[layer_idx]
-        a = layer.anchor_len
+        """Build `[B_act, H_q, Q, K_total]` additive attention mask with `+ln(M_i)` gist bias."""
+        active = self._get_active_indices(batch_size)
+        b_cur = len(active)
         c = self.sgf_config.well_capacity
-        tail = layer.recalled_len + layer.bridge_len + layer.window_len
-        k_total = a + c + tail + q_len
+        prefix_lens = [
+            self.batch_field_layers[ep][layer_idx].anchor_len
+            + c
+            + self.batch_field_layers[ep][layer_idx].recalled_len
+            + self.batch_field_layers[ep][layer_idx].bridge_len
+            + self.batch_field_layers[ep][layer_idx].window_len
+            for ep in active
+        ]
+        prefix_max = max(prefix_lens)
+        k_total = prefix_max + q_len
 
         mask = torch.zeros(
-            (1, self.num_attention_heads, q_len, k_total), dtype=dtype, device=self.device
+            (b_cur, self.num_attention_heads, q_len, k_total), dtype=dtype, device=self.device
         )
+        for row_i, ep in enumerate(active):
+            layer = self.batch_field_layers[ep][layer_idx]
+            pad_left = prefix_max - prefix_lens[row_i]
+            if pad_left > 0:
+                mask[row_i, :, :, :pad_left] = float("-inf")
+            g_start = pad_left + layer.anchor_len
+            gist_bias_kv = layer.get_gist_logit_bias().to(dtype=dtype)
+            gist_bias_q = gist_bias_kv.repeat_interleave(self.num_kv_groups, dim=0)
+            mask[row_i, :, :, g_start : g_start + c] = gist_bias_q.unsqueeze(1)
 
-        # Gist bias: [H_kv, C] -> repeat for GQA -> [1, H_q, 1, C]
-        gist_bias_kv = layer.get_gist_logit_bias().to(dtype=dtype)
-        gist_bias_q = gist_bias_kv.repeat_interleave(self.num_kv_groups, dim=0)
-        mask[:, :, :, a : a + c] = gist_bias_q.unsqueeze(0).unsqueeze(2)
-
-        # Causal mask for the trailing Q current tokens
         if q_len > 1:
             causal_upper = torch.triu(
                 torch.full((q_len, q_len), float("-inf"), dtype=dtype, device=self.device),
                 diagonal=1,
             )
-            mask[:, :, :, a + c + tail :] = causal_upper.unsqueeze(0).unsqueeze(0)
+            mask[:, :, :, prefix_max:] = causal_upper.unsqueeze(0).unsqueeze(0)
 
         return mask
 
-    def build_slot_bias(self, layer_idx: int, q_len: int) -> Tensor:
-        """Build compact `[1, H_kv, K_total]` fp32 slot bias (zero 4D `[Q, K]` allocation)."""
-        layer = self.field_layers[layer_idx]
-        a = layer.anchor_len
+    def build_slot_bias(self, layer_idx: int, q_len: int, batch_size: int = 1) -> Tensor:
+        """Build compact `[B_act, H_kv, K_total]` fp32 slot bias (zero 4D `[Q, K]` allocation)."""
+        active = self._get_active_indices(batch_size)
+        b_cur = len(active)
         c = self.sgf_config.well_capacity
-        tail = layer.recalled_len + layer.bridge_len + layer.window_len
-        k_total = a + c + tail + q_len
+        prefix_lens = [
+            self.batch_field_layers[ep][layer_idx].anchor_len
+            + c
+            + self.batch_field_layers[ep][layer_idx].recalled_len
+            + self.batch_field_layers[ep][layer_idx].bridge_len
+            + self.batch_field_layers[ep][layer_idx].window_len
+            for ep in active
+        ]
+        prefix_max = max(prefix_lens)
+        k_total = prefix_max + q_len
 
         buf = self._slot_bias_bufs.get(layer_idx)
-        if buf is None or k_total > buf.shape[2]:
+        if buf is None or k_total > buf.shape[2] or b_cur > buf.shape[0]:
             new_cap = max(k_total, (buf.shape[2] * 2) if buf is not None else 4096)
+            new_b = max(b_cur, buf.shape[0] if buf is not None else self.num_episodes)
             buf = torch.zeros(
-                (1, self.num_kv_heads, new_cap), dtype=torch.float32, device=self.device
+                (new_b, self.num_kv_heads, new_cap), dtype=torch.float32, device=self.device
             )
             self._slot_bias_bufs[layer_idx] = buf
 
-        view = buf[:, :, :k_total]
+        view = buf[:b_cur, :, :k_total]
         view.zero_()
-        view[0, :, a : a + c].copy_(layer.get_gist_logit_bias())
+        for row_i, ep in enumerate(active):
+            layer = self.batch_field_layers[ep][layer_idx]
+            pad_left = prefix_max - prefix_lens[row_i]
+            if pad_left > 0:
+                view[row_i, :, :pad_left] = float("-inf")
+            g_start = pad_left + layer.anchor_len
+            view[row_i, :, g_start : g_start + c].copy_(layer.get_gist_logit_bias())
         return view
 
     def attach_to_model(self, model: nn.Module) -> list[RemovableHandle]:
@@ -642,9 +809,12 @@ class SGFCache(DynamicCache):
                     hidden_states: Tensor = (
                         kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
                     )
-                    q_len = hidden_states.shape[1]
+                    b_cur = int(hidden_states.shape[0])
+                    q_len = int(hidden_states.shape[1])
                     if self._use_triton_attn:
-                        slot_bias = self.build_slot_bias(layer_idx=layer_index, q_len=q_len)
+                        slot_bias = self.build_slot_bias(
+                            layer_idx=layer_index, q_len=q_len, batch_size=b_cur
+                        )
                         self._active_slot_bias[layer_index] = slot_bias
                         mask_row_1 = slot_bias.repeat_interleave(
                             self.num_kv_groups, dim=1
@@ -655,34 +825,38 @@ class SGFCache(DynamicCache):
                             layer_idx=layer_index,
                             q_len=q_len,
                             dtype=hidden_states.dtype,
+                            batch_size=b_cur,
                         )
                         mask_row_1 = dense_mask[:, :, -1:, :]
                         sgf_mask_out = dense_mask
 
                     # Compute 1-token last-query probe for live attn_ema & monopoly release
                     q_proj = getattr(_module, "q_proj", None)
-                    if q_proj is not None:
+                    if q_proj is not None and self.sgf_config.enable_gist:
                         h_last = hidden_states[:, -1:, :]
                         q_raw = q_proj(h_last)
                         if q_raw.shape[-1] == self.num_attention_heads * self.head_dim * 2:
                             q_raw, _ = torch.chunk(
-                                q_raw.view(1, 1, self.num_attention_heads, self.head_dim * 2),
+                                q_raw.view(b_cur, 1, self.num_attention_heads, self.head_dim * 2),
                                 2,
                                 dim=-1,
                             )
                         else:
-                            q_raw = q_raw.view(1, 1, self.num_attention_heads, self.head_dim)
+                            q_raw = q_raw.view(b_cur, 1, self.num_attention_heads, self.head_dim)
                         q_norm = getattr(_module, "q_norm", None)
                         if q_norm is not None:
                             q_raw = q_norm(q_raw)
-                        q_last = q_raw.transpose(1, 2)  # [1, H_q, 1, D_h]
-                        q_pos_last = torch.tensor(
-                            [self.get_seq_length(layer_index) + q_len - 1],
-                            device=self.device,
-                            dtype=torch.float32,
-                        )
-                        q_last = apply_rope_pos(q_last, q_pos_last, self.inv_freq)
-                        self._last_q_probe[layer_index] = q_last.detach()
+                        q_last = q_raw.transpose(1, 2)  # [B, H_q, 1, D_h]
+                        active = self._get_active_indices(b_cur)
+                        q_rotated = torch.empty_like(q_last)
+                        for row_i, ep in enumerate(active):
+                            q_pos_i = torch.tensor(
+                                [self.get_seq_length_for(ep) + q_len - 1],
+                                device=self.device,
+                                dtype=torch.float32,
+                            )
+                            q_rotated[row_i] = apply_rope_pos(q_last[row_i], q_pos_i, self.inv_freq)
+                        self._last_q_probe[layer_index] = q_rotated.detach()
                         self._last_mask_row[layer_index] = mask_row_1.detach()
 
                     new_kwargs = dict(kwargs)

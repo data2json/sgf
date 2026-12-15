@@ -1,5 +1,6 @@
 """Semantic Gravity Fields (SGF) — Fixed-memory long-context KV cache for unmodified LLMs."""
 
+from sgf.batch_runner import SGFBatchRunner
 from sgf.cache import SGFCache, get_global_layer_indices
 from sgf.config import SGFConfig, SGFHeuristicsConfig
 from sgf.field import SGFFieldLayer, build_sink_token_lut, compute_gist_frame_positions
@@ -19,6 +20,7 @@ __all__ = [
     "OrbitalRecall",
     "OrbitalRecord",
     "OrbitalStore",
+    "SGFBatchRunner",
     "SGFCache",
     "SGFConfig",
     "SGFGRPORolloutConfig",

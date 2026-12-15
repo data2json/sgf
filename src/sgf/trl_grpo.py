@@ -23,6 +23,7 @@ from typing import Any, Literal
 import torch
 from pydantic import BaseModel, ConfigDict, Field
 
+from sgf.batch_runner import SGFBatchRunner
 from sgf.config import SGFConfig
 from sgf.orbital_recall import filter_superseded_candidates
 from sgf.runner import SGFRunner
@@ -60,6 +61,7 @@ class SGFGRPORolloutConfig(BaseModel):
     recall_on_every_turn: bool = Field(default=True)
     ingest_assistant_turns: bool = Field(default=True)
     env_obs_chunk_size: int = Field(default=2048, ge=64)
+    batched_decode: bool = Field(default=True)
 
 
 @dataclass
@@ -340,6 +342,134 @@ class SGFGRPORolloutWrapper:
             recalled_records_count=recalled_total,
         )
 
+    async def _run_rollouts_batched_async(
+        self,
+        prompts: list[Any],
+        model: Any,
+        tokenizer: Any,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> list[EpisodeRollout]:
+        """Turn-synchronous batched GPU decode + concurrent async environment stepping."""
+        cfg = self.config
+        n_eps = len(prompts)
+        stop_ids = _stop_token_ids(tokenizer, cfg.turn_format)
+        prompt_texts = [_format_initial_prompt(p, tokenizer, cfg) for p in prompts]
+        prompt_ids_list = [
+            list(tokenizer.encode(pt, add_special_tokens=False)) for pt in prompt_texts
+        ]
+
+        runner = SGFBatchRunner(
+            model=model,
+            tokenizer=tokenizer,
+            batch_size=n_eps,
+            sgf_config=cfg.sgf_config,
+            device=device,
+            dtype=dtype,
+        )
+        completion_ids: list[list[int]] = [[] for _ in range(n_eps)]
+        logprobs: list[list[float]] = [[] for _ in range(n_eps)]
+        env_mask: list[list[int]] = [[] for _ in range(n_eps)]
+        total_rewards: list[float] = [0.0] * n_eps
+        turns_done: list[int] = [0] * n_eps
+        recalled_totals: list[int] = [0] * n_eps
+        latest_queries: list[str] = [
+            str(p) if not isinstance(p, list) else str(p[-1]) for p in prompts
+        ]
+        active: list[int] = list(range(n_eps))
+        env_sem = asyncio.Semaphore(cfg.max_concurrent_envs)
+
+        try:
+            runner.prefill_batch(
+                prompt_texts,
+                active_indices=active,
+                chunk_size=cfg.env_obs_chunk_size,
+                ingest_to_store=True,
+            )
+
+            for turn_idx in range(cfg.max_turns):
+                if not active:
+                    break
+
+                if cfg.recall_on_every_turn and cfg.sgf_config.enable_orbital and turn_idx > 0:
+                    rec_counts = runner.recall_batch(
+                        [latest_queries[ep] for ep in active], active_indices=active
+                    )
+                    for ep, cnt in zip(active, rec_counts, strict=True):
+                        recalled_totals[ep] += cnt
+
+                gen_texts, gen_ids_b, gen_lps_b = runner.generate_batch_with_logprobs(
+                    active_indices=active,
+                    max_new_tokens=cfg.max_new_tokens_per_turn,
+                    temperature=cfg.temperature,
+                    top_p=cfg.top_p,
+                    top_k=cfg.top_k,
+                    presence_penalty=cfg.presence_penalty,
+                    repetition_penalty=cfg.repetition_penalty,
+                    stop_token_ids=stop_ids,
+                )
+
+                for r_i, ep in enumerate(active):
+                    turns_done[ep] += 1
+                    completion_ids[ep].extend(gen_ids_b[r_i])
+                    logprobs[ep].extend(gen_lps_b[r_i])
+                    env_mask[ep].extend([1] * len(gen_ids_b[r_i]))
+
+                # Step all active environments concurrently!
+                step_results = await asyncio.gather(
+                    *[
+                        self._call_env(ep, turn_idx, gen_texts[r_i], prompts[ep], env_sem)
+                        for r_i, ep in enumerate(active)
+                    ]
+                )
+
+                next_active: list[int] = []
+                obs_texts: list[str] = []
+                for ep, step_res in zip(active, step_results, strict=True):
+                    total_rewards[ep] += float(step_res.reward)
+                    if step_res.done or turn_idx == cfg.max_turns - 1:
+                        continue
+                    obs_text = _format_env_turn(step_res.observation, cfg)
+                    obs_ids = list(tokenizer.encode(obs_text, add_special_tokens=False))
+                    completion_ids[ep].extend(obs_ids)
+                    logprobs[ep].extend([0.0] * len(obs_ids))
+                    env_mask[ep].extend([0] * len(obs_ids))
+                    latest_queries[ep] = step_res.observation
+                    runner.cache.clear_recalled_pool(batch_idx=ep)
+                    next_active.append(ep)
+                    obs_texts.append(obs_text)
+
+                active = next_active
+                if active:
+                    runner.prefill_batch(
+                        obs_texts,
+                        active_indices=active,
+                        chunk_size=cfg.env_obs_chunk_size,
+                        ingest_to_store=True,
+                    )
+        finally:
+            runner.close()
+
+        fallback_id = int(getattr(tokenizer, "eos_token_id", 0) or 0)
+        episodes: list[EpisodeRollout] = []
+        for ep in range(n_eps):
+            if not completion_ids[ep]:
+                completion_ids[ep] = [fallback_id]
+                logprobs[ep] = [0.0]
+                env_mask[ep] = [0]
+            episodes.append(
+                EpisodeRollout(
+                    prompt_ids=prompt_ids_list[ep],
+                    completion_ids=completion_ids[ep],
+                    logprobs=logprobs[ep],
+                    env_mask=env_mask[ep],
+                    total_reward=total_rewards[ep],
+                    num_turns=turns_done[ep],
+                    recalled_records_count=recalled_totals[ep],
+                )
+            )
+        return episodes
+
     async def run_rollouts_async(
         self,
         prompts: list[Any],
@@ -352,23 +482,32 @@ class SGFGRPORolloutWrapper:
         was_training = bool(getattr(unwrapped, "training", False))
         unwrapped.eval()
 
-        gpu_lock = asyncio.Lock()
-        env_sem = asyncio.Semaphore(self.config.max_concurrent_envs)
         try:
-            tasks = [
-                self._run_episode(
-                    episode_idx=idx,
-                    prompt=p,
+            if self.config.batched_decode and len(prompts) > 0:
+                episodes = await self._run_rollouts_batched_async(
+                    prompts=prompts,
                     model=unwrapped,
                     tokenizer=tokenizer,
                     device=device,
                     dtype=dtype,
-                    gpu_lock=gpu_lock,
-                    env_sem=env_sem,
                 )
-                for idx, p in enumerate(prompts)
-            ]
-            episodes: list[EpisodeRollout] = await asyncio.gather(*tasks)
+            else:
+                gpu_lock = asyncio.Lock()
+                env_sem = asyncio.Semaphore(self.config.max_concurrent_envs)
+                tasks = [
+                    self._run_episode(
+                        episode_idx=idx,
+                        prompt=p,
+                        model=unwrapped,
+                        tokenizer=tokenizer,
+                        device=device,
+                        dtype=dtype,
+                        gpu_lock=gpu_lock,
+                        env_sem=env_sem,
+                    )
+                    for idx, p in enumerate(prompts)
+                ]
+                episodes = await asyncio.gather(*tasks)
         finally:
             unwrapped.train(was_training)
 
