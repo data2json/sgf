@@ -89,8 +89,11 @@ class EpisodeRollout:
 
 
 def _unwrap_model(model: Any) -> Any:
-    """Unwrap DDP / FSDP / Accelerate wrappers to access the underlying CausalLM."""
-    return getattr(model, "module", model)
+    """Unwrap DDP / FSDP / Accelerate / PEFT wrappers to access the underlying CausalLM."""
+    m = getattr(model, "module", model)
+    if hasattr(m, "get_base_model"):
+        m = m.get_base_model()
+    return m
 
 
 def _infer_device_and_dtype(model: Any) -> tuple[torch.device, torch.dtype]:
