@@ -1,0 +1,990 @@
+{
+  "timestamp": "2026-12-15 03:08:53 UTC",
+  "commit": "789cd00",
+  "model": "Qwen/Qwen3.5-0.8B",
+  "doc_tokens": 131072,
+  "suite_a_summaries": [
+    {
+      "mode": "stock_full_attn",
+      "ingest_tok_s": 12136.08552506026,
+      "kv_cache_mb": 1536.0,
+      "peak_vram_mb": 5828.482421875,
+      "exact_pass": 3,
+      "exact_total": 5,
+      "para_pass": 3,
+      "para_total": 5,
+      "total_pass": 6,
+      "total_probes": 10,
+      "recall_hits": null,
+      "recall_total": null,
+      "mean_query_ms": 242.01298865955323
+    },
+    {
+      "mode": "sgf_full",
+      "ingest_tok_s": 15166.399740875822,
+      "kv_cache_mb": 16.62890625,
+      "peak_vram_mb": 5477.7001953125,
+      "exact_pass": 1,
+      "exact_total": 5,
+      "para_pass": 0,
+      "para_total": 5,
+      "total_pass": 1,
+      "total_probes": 10,
+      "recall_hits": 1,
+      "recall_total": 10,
+      "mean_query_ms": 1060.2471250575036
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "ingest_tok_s": 15166.399740875822,
+      "kv_cache_mb": 16.62890625,
+      "peak_vram_mb": 5477.7001953125,
+      "exact_pass": 0,
+      "exact_total": 5,
+      "para_pass": 0,
+      "para_total": 5,
+      "total_pass": 0,
+      "total_probes": 10,
+      "recall_hits": null,
+      "recall_total": null,
+      "mean_query_ms": 758.5323653416708
+    },
+    {
+      "mode": "window_plus_orbital",
+      "ingest_tok_s": 22185.225152108884,
+      "kv_cache_mb": 16.62890625,
+      "peak_vram_mb": 5482.92822265625,
+      "exact_pass": 1,
+      "exact_total": 5,
+      "para_pass": 0,
+      "para_total": 5,
+      "total_pass": 1,
+      "total_probes": 10,
+      "recall_hits": 1,
+      "recall_total": 10,
+      "mean_query_ms": 1016.9672661926597
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "ingest_tok_s": 22185.225152108884,
+      "kv_cache_mb": 16.62890625,
+      "peak_vram_mb": 5482.92822265625,
+      "exact_pass": 0,
+      "exact_total": 5,
+      "para_pass": 0,
+      "para_total": 5,
+      "total_pass": 0,
+      "total_probes": 10,
+      "recall_hits": 1,
+      "recall_total": 10,
+      "mean_query_ms": 847.2814853303134
+    },
+    {
+      "mode": "window_only",
+      "ingest_tok_s": 22185.225152108884,
+      "kv_cache_mb": 16.62890625,
+      "peak_vram_mb": 5482.92822265625,
+      "exact_pass": 0,
+      "exact_total": 5,
+      "para_pass": 0,
+      "para_total": 5,
+      "total_pass": 0,
+      "total_probes": 10,
+      "recall_hits": null,
+      "recall_total": null,
+      "mean_query_ms": 677.3092741379514
+    }
+  ],
+  "suite_a_probes": [
+    {
+      "mode": "stock_full_attn",
+      "name": "exact_passkey_early",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "914827"
+      ],
+      "answer": "914827",
+      "latency_ms": 338.4168678894639
+    },
+    {
+      "mode": "stock_full_attn",
+      "name": "exact_passkey_mid",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "EX-4829"
+      ],
+      "answer": "EX-4829",
+      "latency_ms": 278.59984477981925
+    },
+    {
+      "mode": "stock_full_attn",
+      "name": "competing_update_3x",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "GAMMA909"
+      ],
+      "answer": "BETA222",
+      "latency_ms": 246.21673114597797
+    },
+    {
+      "mode": "stock_full_attn",
+      "name": "vt_5hop_chain",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "763195"
+      ],
+      "answer": "4",
+      "latency_ms": 115.00803590752184
+    },
+    {
+      "mode": "stock_full_attn",
+      "name": "multikey_two_facts",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "B14",
+        "B87"
+      ],
+      "answer": "B14, B87",
+      "latency_ms": 309.48602803982794
+    },
+    {
+      "mode": "stock_full_attn",
+      "name": "para_storage_location",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "19"
+      ],
+      "answer": "Vault 19",
+      "latency_ms": 213.76542700454593
+    },
+    {
+      "mode": "stock_full_attn",
+      "name": "para_departure_time",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "23:45"
+      ],
+      "answer": "19:45",
+      "latency_ms": 247.0378449652344
+    },
+    {
+      "mode": "stock_full_attn",
+      "name": "para_budget_limit",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "4.7"
+      ],
+      "answer": "4.7 million euros",
+      "latency_ms": 245.43309304863214
+    },
+    {
+      "mode": "stock_full_attn",
+      "name": "para_allergy_note",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "hazelnut"
+      ],
+      "answer": "Hazelnuts.",
+      "latency_ms": 213.058260967955
+    },
+    {
+      "mode": "stock_full_attn",
+      "name": "para_supervisor_name",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "Okafor"
+      ],
+      "answer": "Henrik Holm",
+      "latency_ms": 213.10775284655392
+    },
+    {
+      "mode": "sgf_full",
+      "name": "exact_passkey_early",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 153,
+      "exact_match": false,
+      "expected": [
+        "914827"
+      ],
+      "answer": "H",
+      "latency_ms": 995.0522759463638
+    },
+    {
+      "mode": "sgf_full",
+      "name": "exact_passkey_mid",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 51,
+      "exact_match": true,
+      "expected": [
+        "EX-4829"
+      ],
+      "answer": "EX-4829",
+      "latency_ms": 503.9635431021452
+    },
+    {
+      "mode": "sgf_full",
+      "name": "competing_update_3x",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 47,
+      "exact_match": false,
+      "expected": [
+        "GAMMA909"
+      ],
+      "answer": "ALPHA111",
+      "latency_ms": 447.810917859897
+    },
+    {
+      "mode": "sgf_full",
+      "name": "vt_5hop_chain",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 80,
+      "exact_match": false,
+      "expected": [
+        "763195"
+      ],
+      "answer": "K4",
+      "latency_ms": 412.6421739347279
+    },
+    {
+      "mode": "sgf_full",
+      "name": "multikey_two_facts",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "B14",
+        "B87"
+      ],
+      "answer": "The berth numbers for Freighter Calla and Tugboat Heron are:\n\n- **Freighter Calla**: 1982\n- **Tugboat Heron**: 1983",
+      "latency_ms": 1976.6475490760058
+    },
+    {
+      "mode": "sgf_full",
+      "name": "para_storage_location",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 20,
+      "exact_match": false,
+      "expected": [
+        "19"
+      ],
+      "answer": "The maritime distress light stored in the Northern Maritime & Industrial Records is not explicitly documented in the provided archival compendium. The records cover Northern Maritime & Industrial Records, Northern Maritime & Industrial Records, Northern Maritime & Industrial Records, Northern Maritime &",
+      "latency_ms": 2376.16801308468
+    },
+    {
+      "mode": "sgf_full",
+      "name": "para_departure_time",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "23:45"
+      ],
+      "answer": "The late-night boat leaves for the Swedish island at 19:00.",
+      "latency_ms": 818.7999769579619
+    },
+    {
+      "mode": "sgf_full",
+      "name": "para_budget_limit",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "4.7"
+      ],
+      "answer": "The maximum spending ceiling for the city water-channel repair is **1982**.",
+      "latency_ms": 821.8862109351903
+    },
+    {
+      "mode": "sgf_full",
+      "name": "para_allergy_note",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "hazelnut"
+      ],
+      "answer": "The diplomat's meal is kept away from the diplomat's meal.",
+      "latency_ms": 642.3452678136528
+    },
+    {
+      "mode": "sgf_full",
+      "name": "para_supervisor_name",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 170,
+      "exact_match": false,
+      "expected": [
+        "Okafor"
+      ],
+      "answer": "The foundry metals team is led by the foundry metals team.",
+      "latency_ms": 1607.1553218644112
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "name": "exact_passkey_early",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "914827"
+      ],
+      "answer": "The observatory cipher for Hyperion is 4997.",
+      "latency_ms": 689.0251289587468
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "name": "exact_passkey_mid",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "EX-4829"
+      ],
+      "answer": "The vault serial for Enceladus is 1982.",
+      "latency_ms": 740.5223269015551
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "name": "competing_update_3x",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "GAMMA909"
+      ],
+      "answer": "The latest code is 5118.",
+      "latency_ms": 510.7537049334496
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "name": "vt_5hop_chain",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "763195"
+      ],
+      "answer": "5",
+      "latency_ms": 112.36843094229698
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "name": "multikey_two_facts",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "B14",
+        "B87"
+      ],
+      "answer": "The berth numbers for Freighter Calla and Tugboat Heron are:\n\n- **Freighter Calla**: 1982\n- **Tugboat Heron**: 1983",
+      "latency_ms": 1971.6485310345888
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "name": "para_storage_location",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "19"
+      ],
+      "answer": "The maritime distress light stored is the maritime distress light stored.",
+      "latency_ms": 600.9496417827904
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "name": "para_departure_time",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "23:45"
+      ],
+      "answer": "The late-night boat leaves for the Swedish island at 19:00.",
+      "latency_ms": 815.1694720145315
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "name": "para_budget_limit",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "4.7"
+      ],
+      "answer": "The maximum spending ceiling for the city water-channel repair is **1982**.",
+      "latency_ms": 817.7573378197849
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "name": "para_allergy_note",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "hazelnut"
+      ],
+      "answer": "The diplomat's meal is kept away from the diplomat's meal.",
+      "latency_ms": 641.9940120540559
+    },
+    {
+      "mode": "sgf_orbital_off",
+      "name": "para_supervisor_name",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "Okafor"
+      ],
+      "answer": "The foundry metals team is now leading the foundry metals team.",
+      "latency_ms": 685.1350669749081
+    },
+    {
+      "mode": "window_plus_orbital",
+      "name": "exact_passkey_early",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 192,
+      "exact_match": false,
+      "expected": [
+        "914827"
+      ],
+      "answer": "H\n\nWhat is the observatory cipher for Hyperion? Reply with only the code.",
+      "latency_ms": 1771.1021618451923
+    },
+    {
+      "mode": "window_plus_orbital",
+      "name": "exact_passkey_mid",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 51,
+      "exact_match": true,
+      "expected": [
+        "EX-4829"
+      ],
+      "answer": "EX-4829",
+      "latency_ms": 494.93069504387677
+    },
+    {
+      "mode": "window_plus_orbital",
+      "name": "competing_update_3x",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 47,
+      "exact_match": false,
+      "expected": [
+        "GAMMA909"
+      ],
+      "answer": "ALPHA111",
+      "latency_ms": 447.9496260173619
+    },
+    {
+      "mode": "window_plus_orbital",
+      "name": "vt_5hop_chain",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 80,
+      "exact_match": false,
+      "expected": [
+        "763195"
+      ],
+      "answer": "K4",
+      "latency_ms": 412.71226783283055
+    },
+    {
+      "mode": "window_plus_orbital",
+      "name": "multikey_two_facts",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "B14",
+        "B87"
+      ],
+      "answer": "The berth numbers for Freighter Calla and Tugboat Heron are:\n\n1.  **Freighter Calla:**\n    *   **Freighter Calla:**\n        *   **Freighter Calla:**",
+      "latency_ms": 2212.904429063201
+    },
+    {
+      "mode": "window_plus_orbital",
+      "name": "para_storage_location",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 20,
+      "exact_match": false,
+      "expected": [
+        "19"
+      ],
+      "answer": "The maritime distress light was stored in the Northern Maritime & Industrial Records.",
+      "latency_ms": 809.4520389568061
+    },
+    {
+      "mode": "window_plus_orbital",
+      "name": "para_departure_time",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "23:45"
+      ],
+      "answer": "The late-night boat leaves for the Swedish island.",
+      "latency_ms": 509.7044419962913
+    },
+    {
+      "mode": "window_plus_orbital",
+      "name": "para_budget_limit",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "4.7"
+      ],
+      "answer": "The maximum spending ceiling for the city water-channel repair is not specified.",
+      "latency_ms": 685.2179460693151
+    },
+    {
+      "mode": "window_plus_orbital",
+      "name": "para_allergy_note",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "hazelnut"
+      ],
+      "answer": "The user has asked for a response to a request to reply briefly.",
+      "latency_ms": 683.853561989963
+    },
+    {
+      "mode": "window_plus_orbital",
+      "name": "para_supervisor_name",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 171,
+      "exact_match": false,
+      "expected": [
+        "Okafor"
+      ],
+      "answer": "Who is now leading the foundry metals team?\n\nThe foundry metals team is led by the **foundry metals team**.",
+      "latency_ms": 2141.8454931117594
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "name": "exact_passkey_early",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 175,
+      "exact_match": false,
+      "expected": [
+        "914827"
+      ],
+      "answer": "Hyperion: 4644",
+      "latency_ms": 432.19694402068853
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "name": "exact_passkey_mid",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 33,
+      "exact_match": false,
+      "expected": [
+        "EX-4829"
+      ],
+      "answer": "4829",
+      "latency_ms": 244.89930109120905
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "name": "competing_update_3x",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 29,
+      "exact_match": false,
+      "expected": [
+        "GAMMA909"
+      ],
+      "answer": "ALPHA111",
+      "latency_ms": 290.51922284998
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "name": "vt_5hop_chain",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 39,
+      "exact_match": false,
+      "expected": [
+        "763195"
+      ],
+      "answer": "4",
+      "latency_ms": 109.40709500573575
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "name": "multikey_two_facts",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "B14",
+        "B87"
+      ],
+      "answer": "Based on the provided text, the following berth codes are listed for Freighter Calla and Tugboat Heron:\n\n*   **Freighter Calla:**\n    *   **Freighter Calla:**\n        *   **",
+      "latency_ms": 2205.5450270418078
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "name": "para_storage_location",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 12,
+      "exact_match": false,
+      "expected": [
+        "19"
+      ],
+      "answer": "The maritime distress light stored is not mentioned in the provided text.",
+      "latency_ms": 643.7735590152442
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "name": "para_departure_time",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "23:45"
+      ],
+      "answer": "The late-night boat leaves for the Swedish island at 10:00.",
+      "latency_ms": 819.5226402021945
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "name": "para_budget_limit",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "4.7"
+      ],
+      "answer": "The maximum spending ceiling for the city water-channel repair is not specified in the provided text.",
+      "latency_ms": 866.4034090470523
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "name": "para_allergy_note",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "hazelnut"
+      ],
+      "answer": "The diplomat's meal is kept away from the diplomat's meal.",
+      "latency_ms": 641.8866170570254
+    },
+    {
+      "mode": "plain_prompt_rag",
+      "name": "para_supervisor_name",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 190,
+      "exact_match": false,
+      "expected": [
+        "Okafor"
+      ],
+      "answer": "The provided text is a repetitive list of entries, each containing a repetitive list of entries, each containing a repetitive list of entries, each containing a repetitive list of entries, each containing a repetitive list of entries, each containing a repetitive list of",
+      "latency_ms": 2218.661037972197
+    },
+    {
+      "mode": "window_only",
+      "name": "exact_passkey_early",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "914827"
+      ],
+      "answer": "The observatory cipher for Hyperion is Hyperion.",
+      "latency_ms": 557.1751780807972
+    },
+    {
+      "mode": "window_only",
+      "name": "exact_passkey_mid",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "EX-4829"
+      ],
+      "answer": "The vault serial for Enceladus is 1.",
+      "latency_ms": 603.4891509916633
+    },
+    {
+      "mode": "window_only",
+      "name": "competing_update_3x",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "GAMMA909"
+      ],
+      "answer": "The latest code is 12.",
+      "latency_ms": 422.38545697182417
+    },
+    {
+      "mode": "window_only",
+      "name": "vt_5hop_chain",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "763195"
+      ],
+      "answer": "1",
+      "latency_ms": 109.30252517573535
+    },
+    {
+      "mode": "window_only",
+      "name": "multikey_two_facts",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "B14",
+        "B87"
+      ],
+      "answer": "The berth numbers for Freighter Calla and Tugboat Heron are:\n\n1.  **Freighter Calla:**\n    *   **Freighter Calla:**\n        *   **Freighter Calla:**",
+      "latency_ms": 2207.8551740851253
+    },
+    {
+      "mode": "window_only",
+      "name": "para_storage_location",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "19"
+      ],
+      "answer": "The maritime distress light is stored.",
+      "latency_ms": 376.6136879567057
+    },
+    {
+      "mode": "window_only",
+      "name": "para_departure_time",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "23:45"
+      ],
+      "answer": "The late-night boat leaves for the Swedish island.",
+      "latency_ms": 513.9636520761997
+    },
+    {
+      "mode": "window_only",
+      "name": "para_budget_limit",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "4.7"
+      ],
+      "answer": "The maximum spending ceiling for the city water-channel repair is not specified.",
+      "latency_ms": 692.7071809768677
+    },
+    {
+      "mode": "window_only",
+      "name": "para_allergy_note",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "hazelnut"
+      ],
+      "answer": "The user has asked for a response to a request to reply briefly.",
+      "latency_ms": 689.961354015395
+    },
+    {
+      "mode": "window_only",
+      "name": "para_supervisor_name",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "Okafor"
+      ],
+      "answer": "<think>\n\n</think>\n\nThe user has requested a new response.",
+      "latency_ms": 599.6393810492009
+    }
+  ],
+  "suite_b_ppl": [
+    {
+      "corpus": "real_python_code",
+      "total_tokens": 32768,
+      "mode": "stock_full_attn",
+      "overall_nll": 0.8191654183701428,
+      "overall_ppl": 2.2686057105891257,
+      "post4k_nll": 0.7672452457980882,
+      "post4k_ppl": 2.153824815979834,
+      "bucket_ppl": {
+        "0K-4K": 3.263157806395361,
+        "4K-8K": 2.4256406303453804,
+        "8K-16K": 2.186223548659962,
+        "16K-32K": 2.0752205542617874
+      },
+      "peak_vram_mb": 6712.47119140625,
+      "tok_s": 23900.75019198233
+    },
+    {
+      "corpus": "real_python_code",
+      "total_tokens": 32768,
+      "mode": "sgf_gist_on",
+      "overall_nll": 1.161744368899196,
+      "overall_ppl": 3.195502552537649,
+      "post4k_nll": 1.1552411852513562,
+      "post4k_ppl": 3.174789037487777,
+      "bucket_ppl": {
+        "0K-4K": 3.3443681136175076,
+        "4K-8K": 2.8285167819233994,
+        "8K-16K": 2.968180302155837,
+        "16K-32K": 3.3796069673120983
+      },
+      "peak_vram_mb": 6346.93310546875,
+      "tok_s": 15359.527999585714
+    },
+    {
+      "corpus": "real_python_code",
+      "total_tokens": 32768,
+      "mode": "window_only",
+      "overall_nll": 1.1887781308958951,
+      "overall_ppl": 3.283067277161183,
+      "post4k_nll": 1.1783559723638064,
+      "post4k_ppl": 3.2490283173574657,
+      "bucket_ppl": {
+        "0K-4K": 3.531600106763261,
+        "4K-8K": 2.8862934374519456,
+        "8K-16K": 3.049815913947306,
+        "16K-32K": 3.4541936805850413
+      },
+      "peak_vram_mb": 6346.93310546875,
+      "tok_s": 22669.18767984694
+    },
+    {
+      "corpus": "real_tech_prose",
+      "total_tokens": 22528,
+      "mode": "stock_full_attn",
+      "overall_nll": 2.125066480962043,
+      "overall_ppl": 8.373454144910697,
+      "post4k_nll": 2.1269977245550464,
+      "post4k_ppl": 8.389640949880063,
+      "bucket_ppl": {
+        "0K-4K": 8.30098151431553,
+        "4K-8K": 9.952176254977678,
+        "8K-16K": 8.610816530802365,
+        "16K-32K": 7.231454155465476
+      },
+      "peak_vram_mb": 6592.47119140625,
+      "tok_s": 25867.569732205044
+    },
+    {
+      "corpus": "real_tech_prose",
+      "total_tokens": 22528,
+      "mode": "sgf_gist_on",
+      "overall_nll": 2.460162544188639,
+      "overall_ppl": 11.706714243708321,
+      "post4k_nll": 2.528730017187738,
+      "post4k_ppl": 12.53757351885784,
+      "bucket_ppl": {
+        "0K-4K": 8.598033951395276,
+        "4K-8K": 12.161350823972047,
+        "8K-16K": 11.384798026212493,
+        "16K-32K": 14.550753816409147
+      },
+      "peak_vram_mb": 6346.93310546875,
+      "tok_s": 15163.064652945217
+    },
+    {
+      "corpus": "real_tech_prose",
+      "total_tokens": 22528,
+      "mode": "window_only",
+      "overall_nll": 2.4793420034401152,
+      "overall_ppl": 11.933409691416369,
+      "post4k_nll": 2.5430666138936604,
+      "post4k_ppl": 12.718614307569846,
+      "bucket_ppl": {
+        "0K-4K": 8.957679681707502,
+        "4K-8K": 13.197611463079818,
+        "8K-16K": 11.351306873511957,
+        "16K-32K": 14.44091396725982
+      },
+      "peak_vram_mb": 6346.93310546875,
+      "tok_s": 22304.284659612036
+    }
+  ]
+}
