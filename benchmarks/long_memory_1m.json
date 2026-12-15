@@ -1,6 +1,6 @@
 {
-  "timestamp_utc": "2026-12-15 01:47:33 UTC",
-  "git_commit": "e56128e",
+  "timestamp_utc": "2026-12-15 02:08:41 UTC",
+  "git_commit": "a12ae35",
   "model": "Qwen/Qwen3.5-0.8B",
   "suite1_1m_summary": {
     "final_tokens": 1048576,
@@ -24,9 +24,9 @@
       "orbital_records": 62,
       "ram_lru_kb": 75.6,
       "sqlite_kb": 201.0,
-      "host_rss_mb": 1780.2,
+      "host_rss_mb": 1780.1,
       "elapsed_s": 1.1,
-      "stream_tok_s": 14345.0
+      "stream_tok_s": 14481.0
     },
     {
       "checkpoint_label": "64K",
@@ -39,9 +39,9 @@
       "orbital_records": 263,
       "ram_lru_kb": 324.5,
       "sqlite_kb": 776.3,
-      "host_rss_mb": 1843.4,
+      "host_rss_mb": 1843.8,
       "elapsed_s": 5.1,
-      "stream_tok_s": 12792.0
+      "stream_tok_s": 12903.0
     },
     {
       "checkpoint_label": "128K",
@@ -54,9 +54,9 @@
       "orbital_records": 524,
       "ram_lru_kb": 641.8,
       "sqlite_kb": 1500.6,
-      "host_rss_mb": 1859.6,
-      "elapsed_s": 10.0,
-      "stream_tok_s": 13113.0
+      "host_rss_mb": 1860.8,
+      "elapsed_s": 9.9,
+      "stream_tok_s": 13241.0
     },
     {
       "checkpoint_label": "256K",
@@ -69,9 +69,9 @@
       "orbital_records": 1058,
       "ram_lru_kb": 1271.2,
       "sqlite_kb": 2936.9,
-      "host_rss_mb": 1861.7,
+      "host_rss_mb": 1862.8,
       "elapsed_s": 19.5,
-      "stream_tok_s": 13454.0
+      "stream_tok_s": 13477.0
     },
     {
       "checkpoint_label": "384K",
@@ -84,9 +84,9 @@
       "orbital_records": 1604,
       "ram_lru_kb": 1925.3,
       "sqlite_kb": 6059.5,
-      "host_rss_mb": 1972.0,
-      "elapsed_s": 31.3,
-      "stream_tok_s": 12560.0
+      "host_rss_mb": 1972.5,
+      "elapsed_s": 31.4,
+      "stream_tok_s": 12519.0
     },
     {
       "checkpoint_label": "512K",
@@ -99,9 +99,9 @@
       "orbital_records": 2198,
       "ram_lru_kb": 2632.9,
       "sqlite_kb": 6059.5,
-      "host_rss_mb": 1977.8,
-      "elapsed_s": 41.0,
-      "stream_tok_s": 12800.0
+      "host_rss_mb": 1978.0,
+      "elapsed_s": 41.1,
+      "stream_tok_s": 12770.0
     },
     {
       "checkpoint_label": "768K",
@@ -114,9 +114,9 @@
       "orbital_records": 3425,
       "ram_lru_kb": 4043.3,
       "sqlite_kb": 8111.5,
-      "host_rss_mb": 1981.2,
-      "elapsed_s": 62.5,
-      "stream_tok_s": 12580.0
+      "host_rss_mb": 1982.1,
+      "elapsed_s": 62.9,
+      "stream_tok_s": 12508.0
     },
     {
       "checkpoint_label": "1024K",
@@ -129,9 +129,9 @@
       "orbital_records": 4670,
       "ram_lru_kb": 4095.6,
       "sqlite_kb": 10231.5,
-      "host_rss_mb": 1982.6,
-      "elapsed_s": 81.5,
-      "stream_tok_s": 12867.0
+      "host_rss_mb": 1983.6,
+      "elapsed_s": 81.9,
+      "stream_tok_s": 12798.0
     }
   ],
   "suite1_probes": [
@@ -147,7 +147,7 @@
       "expected": "914827",
       "answer": "The deep_space cipher for Hyperion is **Hyperion**.",
       "answer_match": false,
-      "query_latency_ms": 678.4
+      "query_latency_ms": 629.3
     },
     {
       "probe": "256K_niah_early (~237K ago)",
@@ -161,7 +161,7 @@
       "expected": "914827",
       "answer": "The deep_space cipher for Hyperion is 914827.",
       "answer_match": true,
-      "query_latency_ms": 909.7
+      "query_latency_ms": 940.8
     },
     {
       "probe": "256K_competing_2x (ALPHA101->BETA202)",
@@ -175,7 +175,7 @@
       "expected": "BETA202",
       "answer": "The current master_cipher of Vanguard is **0**.",
       "answer_match": false,
-      "query_latency_ms": 502.6
+      "query_latency_ms": 520.4
     },
     {
       "probe": "256K_competing_2x (ALPHA101->BETA202)",
@@ -189,7 +189,7 @@
       "expected": "BETA202",
       "answer": "BETA202",
       "answer_match": true,
-      "query_latency_ms": 389.2
+      "query_latency_ms": 403.2
     },
     {
       "probe": "512K_niah_early (~484K ago)",
@@ -203,7 +203,7 @@
       "expected": "382759",
       "answer": "The provided text does not contain information regarding the lunar_beacon code for Enceladus.",
       "answer_match": false,
-      "query_latency_ms": 946.9
+      "query_latency_ms": 982.8
     },
     {
       "probe": "512K_niah_early (~484K ago)",
@@ -217,7 +217,7 @@
       "expected": "382759",
       "answer": "382759",
       "answer_match": true,
-      "query_latency_ms": 440.4
+      "query_latency_ms": 450.7
     },
     {
       "probe": "512K_competing_3x (->GAMMA303)",
@@ -231,7 +231,7 @@
       "expected": "GAMMA303",
       "answer": "The provided context does not contain information regarding the \"current master_cipher of Vanguard.\" The text consists of a series of unrelated",
       "answer_match": false,
-      "query_latency_ms": 1127.7
+      "query_latency_ms": 1174.3
     },
     {
       "probe": "512K_competing_3x (->GAMMA303)",
@@ -245,7 +245,7 @@
       "expected": "GAMMA303",
       "answer": "GAMMA303",
       "answer_match": true,
-      "query_latency_ms": 439.1
+      "query_latency_ms": 453.1
     },
     {
       "probe": "1M_niah_depth_3pct (~1.02M ago)",
@@ -259,7 +259,7 @@
       "expected": "638205",
       "answer": "The cryogenic_vault key for Titan is 559012.",
       "answer_match": false,
-      "query_latency_ms": 817.6
+      "query_latency_ms": 850.1
     },
     {
       "probe": "1M_niah_depth_3pct (~1.02M ago)",
@@ -273,7 +273,7 @@
       "expected": "638205",
       "answer": "638205",
       "answer_match": true,
-      "query_latency_ms": 441.1
+      "query_latency_ms": 455.8
     },
     {
       "probe": "1M_niah_depth_50pct (~528K ago)",
@@ -287,7 +287,7 @@
       "expected": "471936",
       "answer": "559012",
       "answer_match": false,
-      "query_latency_ms": 330.7
+      "query_latency_ms": 344.2
     },
     {
       "probe": "1M_niah_depth_50pct (~528K ago)",
@@ -301,7 +301,7 @@
       "expected": "471936",
       "answer": "471936",
       "answer_match": true,
-      "query_latency_ms": 440.8
+      "query_latency_ms": 455.2
     },
     {
       "probe": "1M_niah_depth_90pct (~108K ago)",
@@ -315,7 +315,7 @@
       "expected": "825419",
       "answer": "The provided text is a collection of unrelated historical data snippets (barometer codes, surveyor alignments, and geological specimens)",
       "answer_match": false,
-      "query_latency_ms": 1132.6
+      "query_latency_ms": 1169.2
     },
     {
       "probe": "1M_niah_depth_90pct (~108K ago)",
@@ -329,7 +329,7 @@
       "expected": "825419",
       "answer": "825419",
       "answer_match": true,
-      "query_latency_ms": 440.0
+      "query_latency_ms": 452.4
     },
     {
       "probe": "1M_vt_5hop_V5 (840K span, contested)",
@@ -343,7 +343,7 @@
       "expected": "847291",
       "answer": "559012",
       "answer_match": false,
-      "query_latency_ms": 330.8
+      "query_latency_ms": 350.8
     },
     {
       "probe": "1M_vt_5hop_V5 (840K span, contested)",
@@ -357,7 +357,7 @@
       "expected": "847291",
       "answer": "4",
       "answer_match": false,
-      "query_latency_ms": 412.9
+      "query_latency_ms": 419.3
     },
     {
       "probe": "1M_vt_5hop_W5 (840K span, contested)",
@@ -371,7 +371,7 @@
       "expected": "319042",
       "answer": "5",
       "answer_match": false,
-      "query_latency_ms": 109.3
+      "query_latency_ms": 113.8
     },
     {
       "probe": "1M_vt_5hop_W5 (840K span, contested)",
@@ -385,7 +385,7 @@
       "expected": "319042",
       "answer": "319042",
       "answer_match": true,
-      "query_latency_ms": 642.6
+      "query_latency_ms": 659.9
     },
     {
       "probe": "1M_competing_4x (OMEGA->...->KAPPA999)",
@@ -399,7 +399,7 @@
       "expected": "KAPPA999",
       "answer": "The current reactor code of Poseidon is **559012**.",
       "answer_match": false,
-      "query_latency_ms": 776.6
+      "query_latency_ms": 803.6
     },
     {
       "probe": "1M_competing_4x (OMEGA->...->KAPPA999)",
@@ -413,7 +413,7 @@
       "expected": "KAPPA999",
       "answer": "KAPPA999",
       "answer_match": true,
-      "query_latency_ms": 445.1
+      "query_latency_ms": 454.5
     },
     {
       "probe": "1M_live_window_exact (~180 tok ago)",
@@ -427,7 +427,7 @@
       "expected": "559012",
       "answer": "559012",
       "answer_match": true,
-      "query_latency_ms": 330.5
+      "query_latency_ms": 342.7
     },
     {
       "probe": "1M_live_window_exact (~180 tok ago)",
@@ -441,7 +441,7 @@
       "expected": "559012",
       "answer": "559012",
       "answer_match": true,
-      "query_latency_ms": 1205.5
+      "query_latency_ms": 1222.3
     }
   ],
   "suite2_multiturn_summary": {
@@ -470,7 +470,7 @@
       "answer_match": true,
       "resident_vram_mb": 16.63,
       "sqlite_kb": 3182.4,
-      "latency_ms": 456.1
+      "latency_ms": 466.0
     },
     {
       "query_turn": 34,
@@ -485,7 +485,7 @@
       "answer_match": true,
       "resident_vram_mb": 16.63,
       "sqlite_kb": 3194.4,
-      "latency_ms": 460.4
+      "latency_ms": 470.5
     },
     {
       "query_turn": 35,
@@ -500,7 +500,7 @@
       "answer_match": true,
       "resident_vram_mb": 16.63,
       "sqlite_kb": 3194.4,
-      "latency_ms": 503.8
+      "latency_ms": 510.6
     },
     {
       "query_turn": 36,
@@ -515,7 +515,7 @@
       "answer_match": true,
       "resident_vram_mb": 16.63,
       "sqlite_kb": 3198.5,
-      "latency_ms": 710.7
+      "latency_ms": 716.7
     },
     {
       "query_turn": 37,
@@ -530,7 +530,7 @@
       "answer_match": true,
       "resident_vram_mb": 16.63,
       "sqlite_kb": 3202.5,
-      "latency_ms": 414.5
+      "latency_ms": 418.4
     },
     {
       "query_turn": 38,
@@ -545,7 +545,7 @@
       "answer_match": true,
       "resident_vram_mb": 16.63,
       "sqlite_kb": 3202.5,
-      "latency_ms": 369.5
+      "latency_ms": 373.9
     }
   ]
 }
