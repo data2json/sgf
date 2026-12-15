@@ -1,0 +1,80 @@
+{
+  "base": {
+    "in_dist_100": {
+      "n": 100,
+      "mean_reward": 0.197,
+      "combined_acc": 0.33,
+      "needs_lookup_acc": 0.04,
+      "needs_lookup_reward": -0.191,
+      "needs_lookup_turns": 2.38,
+      "direct_acc": 0.62,
+      "direct_no_lookup_rate": 0.62,
+      "direct_reward": 0.585,
+      "direct_turns": 1.0
+    },
+    "ood_templates_40": {
+      "n": 40,
+      "mean_reward": 0.0312,
+      "combined_acc": 0.275,
+      "needs_lookup_acc": 0.0,
+      "needs_lookup_reward": -0.4,
+      "needs_lookup_turns": 2.0,
+      "direct_acc": 0.55,
+      "direct_no_lookup_rate": 0.55,
+      "direct_reward": 0.4625,
+      "direct_turns": 1.0
+    }
+  },
+  "l7_20_best_step200": {
+    "in_dist_100": {
+      "n": 100,
+      "mean_reward": 0.992,
+      "combined_acc": 0.85,
+      "needs_lookup_acc": 0.82,
+      "needs_lookup_reward": 0.944,
+      "needs_lookup_turns": 2.24,
+      "direct_acc": 0.88,
+      "direct_no_lookup_rate": 0.88,
+      "direct_reward": 1.04,
+      "direct_turns": 1.0
+    },
+    "ood_templates_40": {
+      "n": 40,
+      "mean_reward": 0.3237,
+      "combined_acc": 0.475,
+      "needs_lookup_acc": 0.0,
+      "needs_lookup_reward": -0.515,
+      "needs_lookup_turns": 1.95,
+      "direct_acc": 0.95,
+      "direct_no_lookup_rate": 0.95,
+      "direct_reward": 1.1625,
+      "direct_turns": 1.0
+    }
+  },
+  "l7_20_final_step250": {
+    "in_dist_100": {
+      "n": 100,
+      "mean_reward": 0.9795,
+      "combined_acc": 0.84,
+      "needs_lookup_acc": 0.78,
+      "needs_lookup_reward": 0.884,
+      "needs_lookup_turns": 2.32,
+      "direct_acc": 0.9,
+      "direct_no_lookup_rate": 0.9,
+      "direct_reward": 1.075,
+      "direct_turns": 1.0
+    },
+    "ood_templates_40": {
+      "n": 40,
+      "mean_reward": 0.3337,
+      "combined_acc": 0.475,
+      "needs_lookup_acc": 0.0,
+      "needs_lookup_reward": -0.495,
+      "needs_lookup_turns": 2.15,
+      "direct_acc": 0.95,
+      "direct_no_lookup_rate": 0.95,
+      "direct_reward": 1.1625,
+      "direct_turns": 1.0
+    }
+  }
+}

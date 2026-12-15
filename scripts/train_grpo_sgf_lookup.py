@@ -25,7 +25,7 @@ from typing import Any
 
 from datasets import Dataset
 from peft import LoraConfig
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, TrainerCallback, TrainerControl, TrainerState
 from trl import GRPOConfig, GRPOTrainer
 
 from sgf.trl_grpo import (
@@ -36,6 +36,23 @@ from sgf.trl_grpo import (
 )
 
 MODEL_ID = "Qwen/Qwen3.5-0.8B"
+# Qwen3.5-0.8B (24 layers) safe RLVR band (L7..L20): freezes Surface Trunk (L0..L6),
+# Readout Cliff (L21..L23), embed_tokens, lm_head, DeltaNet in_proj_a/b, visual, and mtp.
+QWEN35_08B_SAFE_LORA_REGEX = (
+    r"^(?:model\.language_model\.layers|model\.layers)\.(?:[7-9]|1[0-9]|20)\."
+    r"(?:self_attn\.(?:q_proj|k_proj|v_proj|o_proj)"
+    r"|linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj)"
+    r"|mlp\.(?:gate_proj|up_proj|down_proj))$"
+)
+_LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
+_FORBIDDEN_LORA_TOKENS = (
+    "embed_tokens",
+    "lm_head",
+    "in_proj_a",
+    "in_proj_b",
+    "visual",
+    "mtp",
+)
 SYSTEM_PROMPT = (
     "You are an archival assistant. Follow these exact output tags:\n"
     "- If the security code is NOT in the prompt, output ONLY: <lookup>STATION</lookup>\n"
@@ -110,7 +127,8 @@ def _build_tasks(seed: int, n_tasks: int) -> tuple[list[TaskItem], dict[str, Tas
     rng = random.Random(seed)
     items: list[TaskItem] = []
     by_prompt: dict[str, TaskItem] = {}
-    for i in range(n_tasks):
+    while len(items) < n_tasks:
+        i = len(items)
         st = f"{rng.choice(_STATIONS)}-{rng.randint(100, 999)}"
         attr = rng.choice(_ATTRS)
         if rng.random() < 0.5:
@@ -125,6 +143,8 @@ def _build_tasks(seed: int, n_tasks: int) -> tuple[list[TaskItem], dict[str, Tas
         else:
             tmpl = rng.choice(_DIRECT_TEMPLATES)
             prompt = tmpl.format(attr=attr, ent=st, code=code)
+        if prompt in by_prompt:
+            continue
         item = TaskItem(prompt=prompt, entity=st, attr=attr, code=code, needs_lookup=needs_lookup)
         items.append(item)
         by_prompt[prompt] = item
@@ -245,16 +265,51 @@ def _eval_policy(
     return metrics
 
 
+def _audit_lora_modules(model: Any, min_layer: int = 7, max_layer: int = 20) -> None:
+    """Pre-flight audit: verify LoRA targets stay strictly in [min_layer, max_layer]."""
+    lora_names = [n for n, _ in model.named_modules() if n.endswith(".lora_A")]
+    if not lora_names:
+        raise RuntimeError("Pre-flight audit failed: no lora_A modules attached!")
+    layers: set[int] = set()
+    for name in lora_names:
+        for bad in _FORBIDDEN_LORA_TOKENS:
+            if bad in name:
+                raise RuntimeError(f"Pre-flight audit failed: forbidden LoRA module {name!r}")
+        m = _LAYER_IDX_RE.search(name)
+        if m is None:
+            raise RuntimeError(f"Pre-flight audit failed: unexpected LoRA path {name!r}")
+        layers.add(int(m.group(1)))
+    lo, hi = min(layers), max(layers)
+    if lo != min_layer or hi != max_layer:
+        raise RuntimeError(
+            f"Pre-flight audit failed: expected layers [{min_layer}..{max_layer}], got [{lo}..{hi}]"
+        )
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(
+        f"[PRE-FLIGHT OK] {len(lora_names)} LoRA modules across layers {lo}..{hi} "
+        f"({trainable:,} trainable params; L0..{min_layer - 1}, L{max_layer + 1}..23, "
+        "in_proj_a/b, embed/lm_head frozen)"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--steps", type=int, default=25)
+    parser.add_argument("--steps", type=int, default=250)
     parser.add_argument("--num-generations", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=5e-5)
-    parser.add_argument("--out", type=str, default="grpo_lookup_pilot_g16.json")
+    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--beta", type=float, default=0.0)
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--top-k", type=int, default=40)
+    parser.add_argument("--lora-r", type=int, default=8)
+    parser.add_argument("--lora-alpha", type=int, default=16)
+    parser.add_argument("--eval-every", type=int, default=50)
+    parser.add_argument("--output-dir", type=str, default="/tmp/sgf_grpo_lookup_l7_20")
+    parser.add_argument("--out", type=str, default="grpo_lookup_l7_20_g16.json")
     args = parser.parse_args()
 
-    train_items, train_map = _build_tasks(seed=42, n_tasks=160)
+    n_train = max(160, args.steps * args.grad_accum)
+    train_items, train_map = _build_tasks(seed=42, n_tasks=n_train)
     eval_items, eval_map = _build_tasks(seed=999, n_tasks=24)
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
@@ -264,8 +319,9 @@ def main() -> None:
     rollout_cfg = SGFGRPORolloutConfig(
         max_turns=3,
         max_new_tokens_per_turn=32,
-        temperature=0.8,
+        temperature=args.temperature,
         top_p=0.95,
+        top_k=args.top_k,
         max_concurrent_envs=args.num_generations,
         system_prompt=SYSTEM_PROMPT,
         turn_format="chatml",
@@ -273,26 +329,88 @@ def main() -> None:
     )
     rollout_wrapper = SGFGRPORolloutWrapper(env_step_fn=_make_env_fn(train_map), config=rollout_cfg)
 
+    output_dir = Path(args.output_dir)
+    out_path = Path(__file__).resolve().parents[1] / "benchmarks" / args.out
     grpo_args = GRPOConfig(
-        output_dir="/tmp/sgf_grpo_lookup_pilot_g16",
+        output_dir=str(output_dir),
         max_steps=args.steps,
         per_device_train_batch_size=args.num_generations,
         num_generations=args.num_generations,
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         bf16=True,
-        logging_steps=2,
+        logging_steps=max(2, min(10, args.steps // 10 or 2)),
         save_strategy="no",
         report_to=[],
         max_completion_length=256,
-        beta=0.02,
+        beta=args.beta,
     )
     lora_cfg = LoraConfig(
-        r=16,
-        lora_alpha=32,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+        r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=0.0,
+        bias="none",
+        target_modules=QWEN35_08B_SAFE_LORA_REGEX,
         task_type="CAUSAL_LM",
     )
+
+    eval_history: list[dict[str, Any]] = []
+    before_holder: dict[str, Any] = {}
+    cli_eval_every = args.eval_every
+    cli_steps = args.steps
+    cli_num_gen = args.num_generations
+    cli_grad_accum = args.grad_accum
+    cli_lr = args.lr
+    cli_beta = args.beta
+
+    class _PeriodicEvalCallback(TrainerCallback):
+        def __init__(self) -> None:
+            self.best_reward = float("-inf")
+
+        def on_step_end(
+            self,
+            args: Any,
+            state: TrainerState,
+            control: TrainerControl,
+            **kwargs: Any,
+        ) -> None:
+            del args, control
+            step = int(state.global_step)
+            if (
+                cli_eval_every <= 0
+                or step <= 0
+                or step >= cli_steps
+                or step % cli_eval_every != 0
+            ):
+                return
+            model = kwargs.get("model")
+            if model is None:
+                return
+            metrics = _eval_policy(model, tokenizer, eval_items, eval_map, f"S{step:04d}")
+            eval_history.append({"step": step, **metrics})
+            if metrics["mean_reward"] > self.best_reward:
+                self.best_reward = metrics["mean_reward"]
+                best_dir = output_dir / "best_lora"
+                best_dir.mkdir(parents=True, exist_ok=True)
+                model.save_pretrained(str(best_dir))
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "model": MODEL_ID,
+                        "steps": cli_steps,
+                        "completed_steps": step,
+                        "num_generations": cli_num_gen,
+                        "grad_accum": cli_grad_accum,
+                        "lr": cli_lr,
+                        "beta": cli_beta,
+                        "before": before_holder.get("before"),
+                        "eval_history": eval_history,
+                        "log_history": state.log_history,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
 
     train_ds = Dataset.from_dict({"prompt": [it.prompt for it in train_items]})
     trainer = GRPOTrainer(
@@ -303,13 +421,16 @@ def main() -> None:
         peft_config=lora_cfg,
         rollout_func=rollout_wrapper,
         reward_funcs=[make_env_reward_func()],
+        callbacks=[_PeriodicEvalCallback()],
     )
+    _audit_lora_modules(trainer.model, min_layer=7, max_layer=20)
 
     print(
         f"=== Pre-training Eval ({len(eval_items)} held-out tasks: "
         "50% needs-lookup, 50% direct) ==="
     )
     before = _eval_policy(trainer.model, tokenizer, eval_items, eval_map, "BEFORE")
+    before_holder["before"] = before
 
     print(f"\n=== Running {args.steps} GRPO Steps with SGFGRPORolloutWrapper + env_mask ===")
     trainer.train()
@@ -320,14 +441,22 @@ def main() -> None:
     )
     after = _eval_policy(trainer.model, tokenizer, eval_items, eval_map, "AFTER")
 
-    out_path = Path(__file__).resolve().parents[1] / "benchmarks" / args.out
+    final_dir = output_dir / "final_lora"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    trainer.model.save_pretrained(str(final_dir))
+
     out_path.write_text(
         json.dumps(
             {
                 "model": MODEL_ID,
                 "steps": args.steps,
+                "completed_steps": args.steps,
+                "num_generations": args.num_generations,
+                "grad_accum": args.grad_accum,
                 "lr": args.lr,
+                "beta": args.beta,
                 "before": before,
+                "eval_history": eval_history,
                 "after": after,
                 "log_history": trainer.state.log_history,
             },
