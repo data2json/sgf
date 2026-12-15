@@ -1,6 +1,6 @@
 {
-  "timestamp_utc": "2026-12-15 02:06:40 UTC",
-  "git_commit": "a12ae35",
+  "timestamp_utc": "2026-12-15 02:24:37 UTC",
+  "git_commit": "7afe1f1",
   "model": "Qwen/Qwen3.5-0.8B",
   "context_tokens_per_seed": 131072,
   "seeds": [
@@ -9,10 +9,10 @@
     303
   ],
   "total_trials": 24,
-  "orbital_recall_hits": 18,
-  "orbital_recall_hit_rate": 0.75,
-  "end_to_end_matches": 18,
-  "end_to_end_accuracy": 0.75,
+  "orbital_recall_hits": 24,
+  "orbital_recall_hit_rate": 1.0,
+  "end_to_end_matches": 24,
+  "end_to_end_accuracy": 1.0,
   "per_category": [
     {
       "category": "prose_verb_fact",
@@ -47,8 +47,8 @@
     {
       "category": "vt_5hop_ident",
       "trials": 3,
-      "recall_hits": 0,
-      "answer_matches": 0
+      "recall_hits": 3,
+      "answer_matches": 3
     },
     {
       "category": "decimal_measurement",
@@ -59,8 +59,8 @@
     {
       "category": "eof_freq_summary",
       "trials": 3,
-      "recall_hits": 0,
-      "answer_matches": 0
+      "recall_hits": 3,
+      "answer_matches": 3
     }
   ],
   "trials": [
@@ -76,7 +76,7 @@
       "forbidden": [],
       "answer": "Inspector Elena Vance sealed crate CR-4190 inside cellar bay seven.",
       "answer_match": true,
-      "latency_ms": 935.5
+      "latency_ms": 959.5
     },
     {
       "seed": 101,
@@ -90,7 +90,7 @@
       "forbidden": [],
       "answer": "b7a4-ef2ccd",
       "answer_match": true,
-      "latency_ms": 528.9
+      "latency_ms": 543.3
     },
     {
       "seed": 101,
@@ -105,7 +105,7 @@
       "forbidden": [],
       "answer": "Berth B14 was assigned to the freighter Calla, and berth B93 was assigned to the tugboat Heron.",
       "answer_match": true,
-      "latency_ms": 1508.9
+      "latency_ms": 1548.9
     },
     {
       "seed": 101,
@@ -121,7 +121,7 @@
       ],
       "answer": "Rowan's current locker_pin is 612471.",
       "answer_match": true,
-      "latency_ms": 883.1
+      "latency_ms": 900.4
     },
     {
       "seed": 101,
@@ -137,23 +137,23 @@
       ],
       "answer": "Gate G55.",
       "answer_match": true,
-      "latency_ms": 444.4
+      "latency_ms": 452.1
     },
     {
       "seed": 101,
       "category": "vt_5hop_ident",
-      "recalled_records": 1,
-      "recalled_kv_tokens": 20,
-      "recall_hit": false,
+      "recalled_records": 5,
+      "recalled_kv_tokens": 100,
+      "recall_hit": true,
       "expected": [
         "402537"
       ],
       "forbidden": [
         "609045"
       ],
-      "answer": "reg_a5 = 114000",
-      "answer_match": false,
-      "latency_ms": 667.8
+      "answer": "402537",
+      "answer_match": true,
+      "latency_ms": 653.9
     },
     {
       "seed": 101,
@@ -167,21 +167,21 @@
       "forbidden": [],
       "answer": "819.38 kilopascals.",
       "answer_match": true,
-      "latency_ms": 669.9
+      "latency_ms": 685.8
     },
     {
       "seed": 101,
       "category": "eof_freq_summary",
-      "recalled_records": 4,
-      "recalled_kv_tokens": 162,
-      "recall_hit": false,
+      "recalled_records": 1,
+      "recalled_kv_tokens": 148,
+      "recall_hit": true,
       "expected": [
         "1629"
       ],
       "forbidden": [],
-      "answer": "While 1000 times.",
-      "answer_match": false,
-      "latency_ms": 1278.7
+      "answer": "1629",
+      "answer_match": true,
+      "latency_ms": 356.2
     },
     {
       "seed": 202,
@@ -195,7 +195,7 @@
       "forbidden": [],
       "answer": "CR-7316",
       "answer_match": true,
-      "latency_ms": 438.2
+      "latency_ms": 450.8
     },
     {
       "seed": 202,
@@ -209,7 +209,7 @@
       "forbidden": [],
       "answer": "f018-d1a1de",
       "answer_match": true,
-      "latency_ms": 575.9
+      "latency_ms": 596.0
     },
     {
       "seed": 202,
@@ -224,7 +224,7 @@
       "forbidden": [],
       "answer": "Berth B23 was assigned to the freighter Calla, and berth B63 was assigned to the tugboat Heron.",
       "answer_match": true,
-      "latency_ms": 1504.5
+      "latency_ms": 1542.9
     },
     {
       "seed": 202,
@@ -240,7 +240,7 @@
       ],
       "answer": "708668",
       "answer_match": true,
-      "latency_ms": 439.3
+      "latency_ms": 450.4
     },
     {
       "seed": 202,
@@ -256,23 +256,23 @@
       ],
       "answer": "Gate G68.",
       "answer_match": true,
-      "latency_ms": 443.3
+      "latency_ms": 453.8
     },
     {
       "seed": 202,
       "category": "vt_5hop_ident",
-      "recalled_records": 1,
-      "recalled_kv_tokens": 20,
-      "recall_hit": false,
+      "recalled_records": 5,
+      "recalled_kv_tokens": 100,
+      "recall_hit": true,
       "expected": [
         "564165"
       ],
       "forbidden": [
         "992206"
       ],
-      "answer": "reg_a5 = 114000",
-      "answer_match": false,
-      "latency_ms": 673.4
+      "answer": "564165",
+      "answer_match": true,
+      "latency_ms": 651.5
     },
     {
       "seed": 202,
@@ -286,21 +286,21 @@
       "forbidden": [],
       "answer": "572.15 kilopascals",
       "answer_match": true,
-      "latency_ms": 624.1
+      "latency_ms": 638.7
     },
     {
       "seed": 202,
       "category": "eof_freq_summary",
-      "recalled_records": 4,
-      "recalled_kv_tokens": 163,
-      "recall_hit": false,
+      "recalled_records": 1,
+      "recalled_kv_tokens": 150,
+      "recall_hit": true,
       "expected": [
         "1568"
       ],
       "forbidden": [],
-      "answer": "While 102728.",
-      "answer_match": false,
-      "latency_ms": 1325.8
+      "answer": "1568",
+      "answer_match": true,
+      "latency_ms": 357.6
     },
     {
       "seed": 303,
@@ -314,7 +314,7 @@
       "forbidden": [],
       "answer": "Inspector Elena Vance sealed crate CR-1518 inside cellar bay seven.",
       "answer_match": true,
-      "latency_ms": 890.3
+      "latency_ms": 915.0
     },
     {
       "seed": 303,
@@ -328,7 +328,7 @@
       "forbidden": [],
       "answer": "7af9-63caaa",
       "answer_match": true,
-      "latency_ms": 526.3
+      "latency_ms": 544.3
     },
     {
       "seed": 303,
@@ -343,7 +343,7 @@
       "forbidden": [],
       "answer": "*   **Freighter Calla:** Berth B16\n*   **Tugboat Heron:** Berth B87",
       "answer_match": true,
-      "latency_ms": 1487.8
+      "latency_ms": 1523.1
     },
     {
       "seed": 303,
@@ -359,7 +359,7 @@
       ],
       "answer": "Rowan's current locker_pin is 635620.",
       "answer_match": true,
-      "latency_ms": 853.9
+      "latency_ms": 860.5
     },
     {
       "seed": 303,
@@ -375,23 +375,23 @@
       ],
       "answer": "Gate G74.",
       "answer_match": true,
-      "latency_ms": 443.9
+      "latency_ms": 448.4
     },
     {
       "seed": 303,
       "category": "vt_5hop_ident",
-      "recalled_records": 1,
-      "recalled_kv_tokens": 20,
-      "recall_hit": false,
+      "recalled_records": 5,
+      "recalled_kv_tokens": 100,
+      "recall_hit": true,
       "expected": [
         "517626"
       ],
       "forbidden": [
         "265360"
       ],
-      "answer": "reg_a5 = 114000",
-      "answer_match": false,
-      "latency_ms": 674.5
+      "answer": "517626",
+      "answer_match": true,
+      "latency_ms": 645.1
     },
     {
       "seed": 303,
@@ -405,21 +405,21 @@
       "forbidden": [],
       "answer": "529.71 kilopascals.",
       "answer_match": true,
-      "latency_ms": 673.2
+      "latency_ms": 678.9
     },
     {
       "seed": 303,
       "category": "eof_freq_summary",
-      "recalled_records": 4,
-      "recalled_kv_tokens": 164,
-      "recall_hit": false,
+      "recalled_records": 1,
+      "recalled_kv_tokens": 147,
+      "recall_hit": true,
       "expected": [
         "1544"
       ],
       "forbidden": [],
-      "answer": "While 108996.",
-      "answer_match": false,
-      "latency_ms": 1329.0
+      "answer": "1544",
+      "answer_match": true,
+      "latency_ms": 351.2
     }
   ]
 }
