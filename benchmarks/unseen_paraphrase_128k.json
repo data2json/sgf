@@ -1,0 +1,813 @@
+{
+  "timestamp": "2026-12-15 04:02:39 UTC",
+  "commit": "c3f3723",
+  "model": "Qwen/Qwen3.5-0.8B",
+  "doc_tokens": 131072,
+  "seeds": [
+    707,
+    808,
+    909
+  ],
+  "summaries": [
+    {
+      "mode": "stock_full_attn",
+      "para_pass": 8,
+      "para_total": 12,
+      "exact_pass": 3,
+      "exact_total": 6,
+      "total_pass": 11,
+      "total_trials": 18,
+      "recall_hits": null,
+      "recall_total": null,
+      "kv_cache_mb": 1536.0,
+      "mean_ingest_tok_s": 13183.8,
+      "mean_query_ms": 248.4
+    },
+    {
+      "mode": "sgf_full",
+      "para_pass": 6,
+      "para_total": 12,
+      "exact_pass": 6,
+      "exact_total": 6,
+      "total_pass": 12,
+      "total_trials": 18,
+      "recall_hits": 16,
+      "recall_total": 18,
+      "kv_cache_mb": 16.63,
+      "mean_ingest_tok_s": 9662.0,
+      "mean_query_ms": 1492.5
+    },
+    {
+      "mode": "window_equal_832_orbital",
+      "para_pass": 5,
+      "para_total": 12,
+      "exact_pass": 6,
+      "exact_total": 6,
+      "total_pass": 11,
+      "total_trials": 18,
+      "recall_hits": 16,
+      "recall_total": 18,
+      "kv_cache_mb": 16.58,
+      "mean_ingest_tok_s": 12047.3,
+      "mean_query_ms": 1387.6
+    }
+  ],
+  "trials": [
+    {
+      "seed": 707,
+      "mode": "stock_full_attn",
+      "name": "para_fuel_reserve",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "1594"
+      ],
+      "answer": "0 liters",
+      "latency_ms": 205.9630029834807
+    },
+    {
+      "seed": 707,
+      "mode": "stock_full_attn",
+      "name": "para_specimen_depth",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "830"
+      ],
+      "answer": "830 meters",
+      "latency_ms": 209.21076810918748
+    },
+    {
+      "seed": 707,
+      "mode": "stock_full_attn",
+      "name": "para_curator_transfer",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "Kowalski"
+      ],
+      "answer": "Dario Bauer",
+      "latency_ms": 180.39306695573032
+    },
+    {
+      "seed": 707,
+      "mode": "stock_full_attn",
+      "name": "para_quarantine_duration",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "21"
+      ],
+      "answer": "The imported oranges were held back for 21 days.",
+      "latency_ms": 464.1825759317726
+    },
+    {
+      "seed": 707,
+      "mode": "stock_full_attn",
+      "name": "exact_update_3x",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "ORB-856"
+      ],
+      "answer": "ORB-856",
+      "latency_ms": 241.95407307706773
+    },
+    {
+      "seed": 707,
+      "mode": "stock_full_attn",
+      "name": "exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "237492"
+      ],
+      "answer": "3",
+      "latency_ms": 114.05296507291496
+    },
+    {
+      "seed": 707,
+      "mode": "sgf_full",
+      "name": "para_fuel_reserve",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "1594"
+      ],
+      "answer": "The secondary depot received 1200 liters of spare jet fuel.",
+      "latency_ms": 1661.6575738880783
+    },
+    {
+      "seed": 707,
+      "mode": "sgf_full",
+      "name": "para_specimen_depth",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 185,
+      "exact_match": true,
+      "expected": [
+        "830"
+      ],
+      "answer": "830 meters below the caldera floor.",
+      "latency_ms": 1409.484869102016
+    },
+    {
+      "seed": 707,
+      "mode": "sgf_full",
+      "name": "para_curator_transfer",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 190,
+      "exact_match": false,
+      "expected": [
+        "Kowalski"
+      ],
+      "answer": "The dried-plant archive is currently in charge of the herbarium vault.",
+      "latency_ms": 1714.5807179622352
+    },
+    {
+      "seed": 707,
+      "mode": "sgf_full",
+      "name": "para_quarantine_duration",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 177,
+      "exact_match": true,
+      "expected": [
+        "21"
+      ],
+      "answer": "The imported oranges were held back for 21 days after finding scale insects.",
+      "latency_ms": 1677.572350949049
+    },
+    {
+      "seed": 707,
+      "mode": "sgf_full",
+      "name": "exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 171,
+      "exact_match": true,
+      "expected": [
+        "ORB-856"
+      ],
+      "answer": "ORB-856",
+      "latency_ms": 1142.4258321058005
+    },
+    {
+      "seed": 707,
+      "mode": "sgf_full",
+      "name": "exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 181,
+      "exact_match": true,
+      "expected": [
+        "237492"
+      ],
+      "answer": "237492",
+      "latency_ms": 1179.0969329886138
+    },
+    {
+      "seed": 707,
+      "mode": "window_equal_832_orbital",
+      "name": "para_fuel_reserve",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "1594"
+      ],
+      "answer": "0.0 liters.",
+      "latency_ms": 2560.265513835475
+    },
+    {
+      "seed": 707,
+      "mode": "window_equal_832_orbital",
+      "name": "para_specimen_depth",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 185,
+      "exact_match": true,
+      "expected": [
+        "830"
+      ],
+      "answer": "830 meters below the caldera floor.",
+      "latency_ms": 1403.0179989058524
+    },
+    {
+      "seed": 707,
+      "mode": "window_equal_832_orbital",
+      "name": "para_curator_transfer",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 189,
+      "exact_match": false,
+      "expected": [
+        "Kowalski"
+      ],
+      "answer": "Dario Bauer",
+      "latency_ms": 1095.4124091658741
+    },
+    {
+      "seed": 707,
+      "mode": "window_equal_832_orbital",
+      "name": "para_quarantine_duration",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 176,
+      "exact_match": true,
+      "expected": [
+        "21"
+      ],
+      "answer": "The imported oranges were held back for 21 days due to scale insects.",
+      "latency_ms": 1674.6852840296924
+    },
+    {
+      "seed": 707,
+      "mode": "window_equal_832_orbital",
+      "name": "exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 170,
+      "exact_match": true,
+      "expected": [
+        "ORB-856"
+      ],
+      "answer": "ORB-856",
+      "latency_ms": 1947.9413810186088
+    },
+    {
+      "seed": 707,
+      "mode": "window_equal_832_orbital",
+      "name": "exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 181,
+      "exact_match": true,
+      "expected": [
+        "237492"
+      ],
+      "answer": "237492",
+      "latency_ms": 1127.6312349364161
+    },
+    {
+      "seed": 808,
+      "mode": "stock_full_attn",
+      "name": "para_fuel_reserve",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "4435"
+      ],
+      "answer": "0 liters",
+      "latency_ms": 142.3498389776796
+    },
+    {
+      "seed": 808,
+      "mode": "stock_full_attn",
+      "name": "para_specimen_depth",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "673"
+      ],
+      "answer": "673 meters",
+      "latency_ms": 207.66368508338928
+    },
+    {
+      "seed": 808,
+      "mode": "stock_full_attn",
+      "name": "para_curator_transfer",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "Lindqvist"
+      ],
+      "answer": "Amina Lindqvist",
+      "latency_ms": 239.84891409054399
+    },
+    {
+      "seed": 808,
+      "mode": "stock_full_attn",
+      "name": "para_quarantine_duration",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "20"
+      ],
+      "answer": "The imported oranges were held back for 20 days.",
+      "latency_ms": 461.4251428283751
+    },
+    {
+      "seed": 808,
+      "mode": "stock_full_attn",
+      "name": "exact_update_3x",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "ORB-825"
+      ],
+      "answer": "ORB-825",
+      "latency_ms": 240.8438790589571
+    },
+    {
+      "seed": 808,
+      "mode": "stock_full_attn",
+      "name": "exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "680239"
+      ],
+      "answer": "sig_4 = sig_3.",
+      "latency_ms": 335.37496998906136
+    },
+    {
+      "seed": 808,
+      "mode": "sgf_full",
+      "name": "para_fuel_reserve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 186,
+      "exact_match": false,
+      "expected": [
+        "4435"
+      ],
+      "answer": "The secondary depot received 1200 liters of fuel.",
+      "latency_ms": 1571.161735104397
+    },
+    {
+      "seed": 808,
+      "mode": "sgf_full",
+      "name": "para_specimen_depth",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 184,
+      "exact_match": true,
+      "expected": [
+        "673"
+      ],
+      "answer": "The volcanic rock cylinder was extracted at an underground distance of approximately 673 meters below the caldera floor.",
+      "latency_ms": 2016.840408090502
+    },
+    {
+      "seed": 808,
+      "mode": "sgf_full",
+      "name": "para_curator_transfer",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 157,
+      "exact_match": false,
+      "expected": [
+        "Lindqvist"
+      ],
+      "answer": "The dried-plant archive is taking over leadership of the dried-plant archive.",
+      "latency_ms": 1704.9785580020398
+    },
+    {
+      "seed": 808,
+      "mode": "sgf_full",
+      "name": "para_quarantine_duration",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 188,
+      "exact_match": true,
+      "expected": [
+        "20"
+      ],
+      "answer": "The imported oranges were held back due to pests for 20 days.",
+      "latency_ms": 1648.0025369673967
+    },
+    {
+      "seed": 808,
+      "mode": "sgf_full",
+      "name": "exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 172,
+      "exact_match": true,
+      "expected": [
+        "ORB-825"
+      ],
+      "answer": "ORB-825",
+      "latency_ms": 1099.5259680785239
+    },
+    {
+      "seed": 808,
+      "mode": "sgf_full",
+      "name": "exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 180,
+      "exact_match": true,
+      "expected": [
+        "680239"
+      ],
+      "answer": "680239",
+      "latency_ms": 1140.7658909447491
+    },
+    {
+      "seed": 808,
+      "mode": "window_equal_832_orbital",
+      "name": "para_fuel_reserve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 185,
+      "exact_match": false,
+      "expected": [
+        "4435"
+      ],
+      "answer": "No.",
+      "latency_ms": 1070.0268188957125
+    },
+    {
+      "seed": 808,
+      "mode": "window_equal_832_orbital",
+      "name": "para_specimen_depth",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 184,
+      "exact_match": false,
+      "expected": [
+        "673"
+      ],
+      "answer": "100 meters.",
+      "latency_ms": 1198.9207279402763
+    },
+    {
+      "seed": 808,
+      "mode": "window_equal_832_orbital",
+      "name": "para_curator_transfer",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 158,
+      "exact_match": false,
+      "expected": [
+        "Lindqvist"
+      ],
+      "answer": "The dried-plant archive is taking over leadership of the dried-plant archive.",
+      "latency_ms": 1705.9924039058387
+    },
+    {
+      "seed": 808,
+      "mode": "window_equal_832_orbital",
+      "name": "para_quarantine_duration",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 189,
+      "exact_match": true,
+      "expected": [
+        "20"
+      ],
+      "answer": "The imported oranges were held back due to pests for 20 days.",
+      "latency_ms": 1654.1246550623327
+    },
+    {
+      "seed": 808,
+      "mode": "window_equal_832_orbital",
+      "name": "exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 172,
+      "exact_match": true,
+      "expected": [
+        "ORB-825"
+      ],
+      "answer": "ORB-825",
+      "latency_ms": 1146.1191719863564
+    },
+    {
+      "seed": 808,
+      "mode": "window_equal_832_orbital",
+      "name": "exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 180,
+      "exact_match": true,
+      "expected": [
+        "680239"
+      ],
+      "answer": "680239",
+      "latency_ms": 1196.976020000875
+    },
+    {
+      "seed": 909,
+      "mode": "stock_full_attn",
+      "name": "para_fuel_reserve",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "3137"
+      ],
+      "answer": "0 liters",
+      "latency_ms": 144.75901215337217
+    },
+    {
+      "seed": 909,
+      "mode": "stock_full_attn",
+      "name": "para_specimen_depth",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "889"
+      ],
+      "answer": "889 meters",
+      "latency_ms": 211.20361308567226
+    },
+    {
+      "seed": 909,
+      "mode": "stock_full_attn",
+      "name": "para_curator_transfer",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "Nystrom"
+      ],
+      "answer": "Mateo Nystrom",
+      "latency_ms": 244.6598040405661
+    },
+    {
+      "seed": 909,
+      "mode": "stock_full_attn",
+      "name": "para_quarantine_duration",
+      "group": "paraphrased",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "23"
+      ],
+      "answer": "The imported oranges were held back for 23 days.",
+      "latency_ms": 470.85482510738075
+    },
+    {
+      "seed": 909,
+      "mode": "stock_full_attn",
+      "name": "exact_update_3x",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": true,
+      "expected": [
+        "ORB-908"
+      ],
+      "answer": "ORB-908",
+      "latency_ms": 243.45230986364186
+    },
+    {
+      "seed": 909,
+      "mode": "stock_full_attn",
+      "name": "exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": null,
+      "recalled_tokens": 0,
+      "exact_match": false,
+      "expected": [
+        "659135"
+      ],
+      "answer": "3",
+      "latency_ms": 113.8689280487597
+    },
+    {
+      "seed": 909,
+      "mode": "sgf_full",
+      "name": "para_fuel_reserve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 185,
+      "exact_match": false,
+      "expected": [
+        "3137"
+      ],
+      "answer": "The secondary depot received 1200 liters of jet fuel.",
+      "latency_ms": 1590.7152299769223
+    },
+    {
+      "seed": 909,
+      "mode": "sgf_full",
+      "name": "para_specimen_depth",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 184,
+      "exact_match": true,
+      "expected": [
+        "889"
+      ],
+      "answer": "The volcanic rock cylinder was extracted at an underground distance of 889 meters.",
+      "latency_ms": 1725.8595318999141
+    },
+    {
+      "seed": 909,
+      "mode": "sgf_full",
+      "name": "para_curator_transfer",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 187,
+      "exact_match": false,
+      "expected": [
+        "Nystrom"
+      ],
+      "answer": "The dried-plant archive is taking over leadership of the dried-plant archive.",
+      "latency_ms": 1682.6456161215901
+    },
+    {
+      "seed": 909,
+      "mode": "sgf_full",
+      "name": "para_quarantine_duration",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 156,
+      "exact_match": true,
+      "expected": [
+        "23"
+      ],
+      "answer": "The imported oranges were held back for 23 days after finding scale insects.",
+      "latency_ms": 1677.0938478875905
+    },
+    {
+      "seed": 909,
+      "mode": "sgf_full",
+      "name": "exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 169,
+      "exact_match": true,
+      "expected": [
+        "ORB-908"
+      ],
+      "answer": "ORB-908",
+      "latency_ms": 1092.4076321534812
+    },
+    {
+      "seed": 909,
+      "mode": "sgf_full",
+      "name": "exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 178,
+      "exact_match": true,
+      "expected": [
+        "659135"
+      ],
+      "answer": "659135",
+      "latency_ms": 1129.7278800047934
+    },
+    {
+      "seed": 909,
+      "mode": "window_equal_832_orbital",
+      "name": "para_fuel_reserve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 186,
+      "exact_match": false,
+      "expected": [
+        "3137"
+      ],
+      "answer": "0.0 liters.",
+      "latency_ms": 1190.6698520760983
+    },
+    {
+      "seed": 909,
+      "mode": "window_equal_832_orbital",
+      "name": "para_specimen_depth",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 184,
+      "exact_match": true,
+      "expected": [
+        "889"
+      ],
+      "answer": "889 meters.",
+      "latency_ms": 1185.8396078459918
+    },
+    {
+      "seed": 909,
+      "mode": "window_equal_832_orbital",
+      "name": "para_curator_transfer",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 190,
+      "exact_match": false,
+      "expected": [
+        "Nystrom"
+      ],
+      "answer": "Amina Bauer",
+      "latency_ms": 1106.1074039898813
+    },
+    {
+      "seed": 909,
+      "mode": "window_equal_832_orbital",
+      "name": "para_quarantine_duration",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 156,
+      "exact_match": true,
+      "expected": [
+        "23"
+      ],
+      "answer": "The imported oranges were held back for 23 days.",
+      "latency_ms": 1498.175204033032
+    },
+    {
+      "seed": 909,
+      "mode": "window_equal_832_orbital",
+      "name": "exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 169,
+      "exact_match": true,
+      "expected": [
+        "ORB-908"
+      ],
+      "answer": "ORB-908",
+      "latency_ms": 1085.8566609676927
+    },
+    {
+      "seed": 909,
+      "mode": "window_equal_832_orbital",
+      "name": "exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 178,
+      "exact_match": true,
+      "expected": [
+        "659135"
+      ],
+      "answer": "659135",
+      "latency_ms": 1129.1258661076427
+    }
+  ]
+}
