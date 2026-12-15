@@ -92,7 +92,7 @@ class OrbitalRecall:
             idf = math.log(1.0 + n_docs / (1.0 + len(postings)))
             for rid in postings:
                 m = store.meta.get(rid)
-                if m is None or m.true_token_pos >= live_window_floor:
+                if m is None or (not m.is_synthetic and m.true_token_pos >= live_window_floor):
                     continue
                 scores[rid] = scores.get(rid, 0.0) + idf
 
@@ -104,7 +104,7 @@ class OrbitalRecall:
             ent_idf = math.log(1.0 + n_docs / (1.0 + len(ent_postings)))
             for rid in ent_postings:
                 m = store.meta.get(rid)
-                if m is None or m.true_token_pos >= live_window_floor:
+                if m is None or (not m.is_synthetic and m.true_token_pos >= live_window_floor):
                     continue
                 scores[rid] = scores.get(rid, 0.0) + ent_idf
 
@@ -146,7 +146,7 @@ class OrbitalRecall:
                     old_meta = store.meta.get(old_nb)
                     if (
                         old_meta is not None
-                        and old_meta.true_token_pos < live_window_floor
+                        and (old_meta.is_synthetic or old_meta.true_token_pos < live_window_floor)
                         and hop_score > selected_scores.get(old_nb, -1.0)
                     ):
                         selected_scores[old_nb] = hop_score
@@ -156,7 +156,7 @@ class OrbitalRecall:
                     new_meta = store.meta.get(new_nb)
                     if (
                         new_meta is not None
-                        and new_meta.true_token_pos < live_window_floor
+                        and (new_meta.is_synthetic or new_meta.true_token_pos < live_window_floor)
                         and parent_score > selected_scores.get(new_nb, -1.0)
                     ):
                         selected_scores[new_nb] = parent_score
@@ -169,7 +169,9 @@ class OrbitalRecall:
                         continue
                     for nb in ent_set:
                         nb_meta = store.meta.get(nb)
-                        if nb_meta is None or nb_meta.true_token_pos >= live_window_floor:
+                        if nb_meta is None or (
+                            not nb_meta.is_synthetic and nb_meta.true_token_pos >= live_window_floor
+                        ):
                             continue
                         if hop_score > selected_scores.get(nb, -1.0):
                             selected_scores[nb] = hop_score

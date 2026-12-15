@@ -100,7 +100,7 @@ _POSSESSIVE_IS_RE = re.compile(
     r"(?:is|was|changed\s+to|updated\s+to)\s+([^\s.,;]+)",
     re.IGNORECASE,
 )
-_VAR_OR_ENTITY_RE = re.compile(r"\b(?:[A-Z][A-Za-z0-9_]{1,31}|[A-Za-z]+\d+)\b")
+_VAR_OR_ENTITY_RE = re.compile(r"\b(?:[A-Z][A-Za-z0-9_]{1,31}|[A-Za-z][A-Za-z0-9_]{0,30}\d+)\b")
 
 
 def extract_content_tokens(text: str) -> list[str]:
@@ -121,8 +121,8 @@ def extract_entity_and_attr(text: str) -> tuple[tuple[str, str] | None, tuple[st
     # 1. Explicit `=` / `:=` assignment: V2 = V1, K1 := 763195 (takes priority over header colons)
     for m in _EQ_ASSIGN_RE.finditer(text):
         lhs = m.group(1).strip().lower()
-        rhs = m.group(2).strip().lower()
-        if rhs in _STOPWORDS:
+        rhs = m.group(2).strip().rstrip(".,;:'\"").lower()
+        if not rhs or rhs in _STOPWORDS:
             continue
         entities.add(lhs)
         if re.match(r"^[a-z][a-z0-9_]*$", rhs):
@@ -152,8 +152,8 @@ def extract_entity_and_attr(text: str) -> tuple[tuple[str, str] | None, tuple[st
     if ea_key is None:
         for m_col in _COLON_ASSIGN_RE.finditer(text):
             lhs = m_col.group(1).strip().lower()
-            rhs = m_col.group(2).strip().lower()
-            if rhs in _STOPWORDS:
+            rhs = m_col.group(2).strip().rstrip(".,;:'\"").lower()
+            if not rhs or rhs in _STOPWORDS:
                 continue
             entities.add(lhs)
             if re.match(r"^[a-z][a-z0-9_]*$", rhs):
@@ -257,6 +257,7 @@ class OrbitalRecord:
     max_nll: float
     mean_nll: float
     token_count: int
+    is_synthetic: bool = False
 
     def approx_payload_bytes(self) -> int:
         return (
@@ -278,6 +279,7 @@ class _RecordMeta:
     supersedes_id: int | None
     entity_keys: tuple[str, ...]
     token_count: int
+    is_synthetic: bool = False
 
 
 class OrbitalStore:
@@ -424,6 +426,7 @@ class OrbitalStore:
             supersedes_id=rec.supersedes_id,
             entity_keys=rec.entity_keys,
             token_count=rec.token_count,
+            is_synthetic=rec.is_synthetic,
         )
 
         # Insert into RAM LRU
@@ -613,6 +616,7 @@ class OrbitalStore:
             max_nll=10.0,
             mean_nll=5.0,
             token_count=tok_count,
+            is_synthetic=True,
         )
         self._next_id += 1
         self._insert_record(rec)

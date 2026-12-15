@@ -308,3 +308,63 @@ def test_sgf_cache_ingest_ring_bypass_matches_small_steps() -> None:
     assert torch.equal(ly_b.window_v, ly_s.window_v)
     assert torch.equal(ly_b.bridge_k[:, :b_len, :], ly_s.bridge_k[:, :b_len, :])
     assert torch.equal(ly_b.bridge_v[:, :b_len, :], ly_s.bridge_v[:, :b_len, :])
+
+
+def test_eof_summary_recallable_at_eof_and_lowercase_var_closure() -> None:
+    """Verify synthetic EOF summary bypasses live-window filter and lowercase_var chains link."""
+    tok = _WhitespaceTokenizer()
+    h_cfg = SGFHeuristicsConfig(statement_min_tokens=3)
+    store = OrbitalStore(heuristics=h_cfg)
+    recall = OrbitalRecall(heuristics=h_cfg)
+    try:
+        # 1. Synthetic EOF frequency summary written at pos == L must still be recallable
+        #    immediately after streaming when live_window_floor == L - 384.
+        doc = "lantern compass lantern barometer lantern compass."
+        store.ingest_text(
+            doc,
+            torch.full((len(tok.encode(doc)),), 1.0),
+            true_pos_start=100,
+            turn_id=1,
+            tokenizer=tok,
+            track_word_freq=True,
+        )
+        eof_rec = store.write_eof_frequency_summary(true_token_pos=5000, turn_id=1, tokenizer=tok)
+        assert eof_rec is not None
+        assert eof_rec.is_synthetic is True
+
+        eof_cands = recall.select_stage1(
+            query_text="According to the document top frequent words summary, what is lantern?",
+            store=store,
+            live_window_floor=5000 - 384,
+        )
+        assert any(r.record_id == eof_rec.record_id for r, _ in eof_cands)
+
+        # 2. Lowercase underscore assignments with trailing sentence periods (`reg_a2 = reg_a1.`)
+        #    must strip the period from RHS and resolve all 5 hops.
+        hops = [
+            "reg_a1 = 402537.",
+            "reg_a2 = reg_a1.",
+            "reg_a3 = reg_a2.",
+            "reg_a4 = reg_a3.",
+            "reg_a5 = reg_a4.",
+        ]
+        for idx, stmt in enumerate(hops):
+            store.ingest_text(
+                stmt,
+                torch.full((len(tok.encode(stmt)),), 8.0),
+                true_pos_start=1000 * (idx + 1),
+                turn_id=1,
+                tokenizer=tok,
+            )
+        selected = recall.select_stage1(
+            query_text="What is the numeric value of reg_a5?",
+            store=store,
+            live_window_floor=10000,
+            max_hops=5,
+        )
+        texts = [rec.statement_text for rec, _ in selected]
+        assert len(selected) == 5
+        assert any("reg_a5 = reg_a4." in t for t in texts)
+        assert any("reg_a1 = 402537." in t for t in texts)
+    finally:
+        store.close()
