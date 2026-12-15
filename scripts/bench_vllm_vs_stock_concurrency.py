@@ -236,10 +236,14 @@ def _write_reports(
         f"- **Model:** `{args.model}` (`bfloat16`, `--enforce-eager`, "
         f"`--no-enable-prefix-caching`, `--gpu-memory-utilization {args.gpu_memory_utilization}`)",
         f"- **Workload:** `~{args.context_len:,}` prompt tokens/stream, `{args.output_len}` output "
-        "tokens/stream, unique per-stream anchor passkey (Resident Field tier)",
+        "tokens/stream, line-0 anchor passkey in repeated filler (Resident Field tier)",
+        "- **Memory note:** `Peak VRAM (MB)` reports `torch.cuda.max_memory_allocated()` "
+        "(PyTorch allocator peak; SGF's 64-slot resident pool is `1,064.2 MB` inside PyTorch, "
+        "whereas Stock vLLM's paged KV pool is allocated outside PyTorch's caching allocator).",
         "",
         "| Streams | Stock Latency | SGF Latency | Speedup | Stock tok/s | SGF tok/s "
-        "| Stock Peak VRAM (MB) | SGF Peak VRAM (MB) | Stock Recall | SGF Recall |",
+        "| Stock PyTorch Peak (MB) | SGF PyTorch Peak (MB) | Stock Line-0 Recall "
+        "| SGF Line-0 Recall |",
         "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |",
     ]
     stock_by_s = {int(r["streams"]): r for r in stock_rows}

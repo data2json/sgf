@@ -146,9 +146,15 @@ def _sgf_merge_nn_kernel(  # type: ignore[no-untyped-def]
         mask=active_i[:, None],
         other=0.0,
     )
-    k_i_f = k_i_raw.to(tl.float32)
-    inv_norm_i = 1.0 / (tl.sqrt(tl.sum(k_i_f * k_i_f, axis=1)) + cosine_eps)
-    if not USE_TC_DOT:
+    if USE_TC_DOT:
+        # Evaluate self-norm^2 through the exact same BF16/FP16 Tensor-Core MMA tree as the
+        # cross-dot numerator so sub-22-bit MMA alignment cancels and cos(k, k) == 1.0 exactly.
+        diag_i = offs_i[:, None] == offs_i[None, :]
+        norm2_i = tl.sum(tl.where(diag_i, tl.dot(k_i_raw, tl.trans(k_i_raw)), 0.0), axis=1)
+        inv_norm_i = 1.0 / (tl.sqrt(norm2_i) + cosine_eps)
+    else:
+        k_i_f = k_i_raw.to(tl.float32)
+        inv_norm_i = 1.0 / (tl.sqrt(tl.sum(k_i_f * k_i_f, axis=1)) + cosine_eps)
         u_i = k_i_f * inv_norm_i[:, None]
 
     m_i = tl.load(Mass_ptr + s_off_i, mask=active_i, other=0.0).to(tl.float32)
@@ -171,15 +177,16 @@ def _sgf_merge_nn_kernel(  # type: ignore[no-untyped-def]
             mask=active_j[:, None],
             other=0.0,
         )
-        k_j_f = k_j_raw.to(tl.float32)
-        inv_norm_j = 1.0 / (tl.sqrt(tl.sum(k_j_f * k_j_f, axis=1)) + cosine_eps)
-
         if USE_TC_DOT:
-            # Exact BF16/FP16 Tensor-Core MMA into FP32, normalized post-dot (< 1.5e-6 error)
+            diag_j = offs_j[:, None] == offs_j[None, :]
+            norm2_j = tl.sum(tl.where(diag_j, tl.dot(k_j_raw, tl.trans(k_j_raw)), 0.0), axis=1)
+            inv_norm_j = 1.0 / (tl.sqrt(norm2_j) + cosine_eps)
             cos_ij = tl.dot(k_i_raw, tl.trans(k_j_raw)) * (
                 inv_norm_i[:, None] * inv_norm_j[None, :]
             )
         else:
+            k_j_f = k_j_raw.to(tl.float32)
+            inv_norm_j = 1.0 / (tl.sqrt(tl.sum(k_j_f * k_j_f, axis=1)) + cosine_eps)
             u_j = k_j_f * inv_norm_j[:, None]
             cos_ij = tl.dot(u_i, tl.trans(u_j), allow_tf32=False)
 

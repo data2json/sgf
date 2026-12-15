@@ -1,4 +1,9 @@
-"""Verify max simultaneous active decoding streams and max pre-allocated resident 128K sessions.
+"""Verify max active short-prompt decoding batch and max pre-allocated fixed-size SGF slots.
+
+Active requests use 60 filler lines (~1.5K tokens/prompt with a line-0 anchor passkey in
+repeated filler); `max_model_len` configures the vLLM engine ceiling (33,824 or 131,072),
+while each pre-allocated `SGFFieldLayer` slot occupies a fixed 16.63 MB across the 6 global
+layers regardless of sequence length.
 
 Logs results to benchmarks/vllm_resident_capacity_log.md.
 Run with:
@@ -68,13 +73,15 @@ dt = time.perf_counter() - t0
 otoks = sum(len(o.outputs[0].token_ids) for o in outs)
 hits = sum(1 for e, o in zip(expected, outs) if e in o.outputs[0].text)
 impls = get_active_sgf_impls()
-n_res = len(impls[0].pool._layers)
+n_res = len(impls[0].pool._layers) + len(impls[0].pool._free_layers)
+n_parked = max(0, n_res - {max_seqs})
+tok_per_req = ptoks // max(1, {max_seqs})
 pool_mb = sum(imp.pool.total_pool_bytes() for imp in impls) / (1024**2)
 peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
 free_b, _ = torch.cuda.mem_get_info()
 print(
-    f"ROW|{{n_res}}|{max_seqs}|{{hits}}/{max_seqs}|{{(ptoks+otoks)/dt:,.1f}}"
-    f"|{{pool_mb:,.1f}}|{{peak_mb:,.1f}}|{{free_b/(1024**2):,.1f}}"
+    f"ROW|{{tok_per_req:,}}|{{n_res}}|{max_seqs}|{{n_parked}}|{{hits}}/{max_seqs}"
+    f"|{{(ptoks+otoks)/dt:,.1f}}|{{pool_mb:,.1f}}|{{peak_mb:,.1f}}|{{free_b/(1024**2):,.1f}}"
 )
 """
     res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
@@ -89,20 +96,20 @@ print(
 def main() -> None:
     configs = [
         # (label, max_model_len, max_seqs, sgf_cap, prealloc)
-        ("Active decode batch (`32K`)", 33824, 256, 256, False),
-        ("Active decode batch max (`32K`)", 33824, 320, 320, False),
-        ("Pre-allocated resident pool (`128K`, balanced)", 131072, 64, 512, True),
-        ("Pre-allocated resident pool (`128K`, high)", 131072, 64, 768, True),
-        ("Pre-allocated resident pool max (`128K`)", 131072, 64, 832, True),
+        ("Active decode batch (`256` short reqs)", 33824, 256, 256, False),
+        ("Active decode batch max (`320` short reqs)", 33824, 320, 320, False),
+        ("Pre-allocated slot pool (`512` slots, balanced)", 131072, 64, 512, True),
+        ("Pre-allocated slot pool (`768` slots, high)", 131072, 64, 768, True),
+        ("Pre-allocated slot pool max (`832` slots)", 131072, 64, 832, True),
     ]
     rows: list[str] = []
     for label, mlen, mseqs, scap, pre in configs:
         print(f"Running {label}: max_seqs={mseqs}, pool={scap}, prealloc={pre} ...", flush=True)
         raw = _run_probe(mlen, mseqs, scap, pre)
-        _, n_res, act, rec, tps, pool_mb, peak_mb, free_mb = raw.split("|")
+        _, ptok_req, n_res, act, parked, rec, tps, pool_mb, peak_mb, free_mb = raw.split("|")
         rows.append(
-            f"| {label} | `{mlen:,}` | `{n_res}` | `{act}` | **{rec}** "
-            f"| {tps} | {pool_mb} | {peak_mb} | {free_mb} |"
+            f"| {label} | `{mlen:,}` | `~{ptok_req}` | `{n_res}` | `{act}` | `{parked}` "
+            f"| **{rec}** | {tps} | {pool_mb} | {peak_mb} | {free_mb} |"
         )
 
     ts = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -110,20 +117,27 @@ def main() -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     content = "\n".join(
         [
-            "# vLLM SGF Resident Session Capacity Log (`--gpu-memory-utilization 0.85`, RTX 4090)",
+            "# vLLM SGF Slot Pool & Active Batch Capacity Log "
+            "(`--gpu-memory-utilization 0.85`, RTX 4090)",
             "",
             f"- **Timestamp:** {ts}",
             f"- **Git commit:** `{_git_rev()}`",
             "- **Hardware & Model:** NVIDIA RTX 4090 (`23.51 GiB` usable), `Qwen/Qwen3.5-0.8B` "
             "(`bfloat16`, `--enforce-eager`, `--no-enable-prefix-caching`, "
             "`--gpu-memory-utilization 0.85`)",
+            "- **Workload note:** Active requests use `60`-line (`~1.5K`-token) prompts with a "
+            "line-0 anchor passkey in repeated filler (`16` output tokens/req). `max_model_len` "
+            "sets the engine ceiling (`33,824` or `131,072`); in the pre-allocated pool runs, "
+            "`64` short requests execute actively while the remaining `SGFFieldLayer` slots sit "
+            "pre-allocated (empty/parked) in GPU VRAM (`16.63 MB` fixed footprint per slot).",
             "- **Env knobs:** `SGF_VLLM_MAX_REQUESTS=<N>` and `SGF_VLLM_PREALLOC=1` "
             "(pre-allocates `SGFFieldLayer` slots upfront before vLLM locks PyTorch's "
             "post-warmup memory fraction)",
             "",
-            "| Mode | `max_model_len` | Resident Sessions | Active Batch | Exact Recall "
-            "| Throughput (tok/s) | SGF Pool VRAM (MB) | PyTorch Peak (MB) | Free CUDA (MB) |",
-            "| :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |",
+            "| Mode | `max_model_len` | Prompt Tok/Req | Allocated Slots | Active Reqs "
+            "| Parked Empty Slots | Active Line-0 Recall | Throughput (tok/s) "
+            "| SGF Pool VRAM (MB) | PyTorch Peak (MB) | Free CUDA (MB) |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |",
             *rows,
             "",
         ]

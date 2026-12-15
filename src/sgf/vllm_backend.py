@@ -580,7 +580,9 @@ class SGFSessionPool:
         self.mono_ptrs_gpu: Tensor = torch.zeros((16, 4), dtype=torch.int64, device=self.device)
         self.mono_goff_cpu: Tensor = torch.zeros((16,), dtype=torch.int32, device="cpu")
         self.mono_goff_gpu: Tensor = torch.zeros((16,), dtype=torch.int32, device=self.device)
-        self._mono_cache_key: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+        self._mono_cache_key: (
+            tuple[tuple[tuple[int, int, int, int], ...], tuple[int, ...]] | None
+        ) = None
         # Tracks (layer_idx, req_id, gist_ver, rope_L, synced_L, is_dirty, g_end) in dec_*_buf[row]
         self.dec_slot_owner: list[tuple[int, str, int, int, int, bool, int] | None] = [None] * 16
         self.dec_bias_buf.fill_(float("-inf"))
@@ -1193,6 +1195,7 @@ class SGFSessionPool:
                 )
             layer = self._layers.pop(evict_key)
             self._gist_cache.pop(evict_key, None)
+            self._mono_cache_key = None
             for idx, owner in enumerate(self.dec_slot_owner):
                 if owner is not None and owner[0] == evict_key[0] and owner[1] == evict_key[1]:
                     self.dec_slot_owner[idx] = None
@@ -1217,6 +1220,7 @@ class SGFSessionPool:
             if len(self._layers) + len(self._free_layers) < self.max_resident_requests:
                 self._free_layers.append(old_layer)
         self._gist_cache.pop(key, None)
+        self._mono_cache_key = None
         for idx, owner in enumerate(self.dec_slot_owner):
             if owner is not None and owner[0] == layer_idx and owner[1] == req_id:
                 self.dec_slot_owner[idx] = None
@@ -1235,6 +1239,8 @@ class SGFSessionPool:
                 old_ly.reset()
                 self._free_layers.append(old_ly)
             self._gist_cache.pop(k, None)
+        if to_del:
+            self._mono_cache_key = None
         for idx, owner in enumerate(self.dec_slot_owner):
             if owner is not None and owner[1] == req_id:
                 self.dec_slot_owner[idx] = None
@@ -2096,7 +2102,18 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             )
             self.pool._mono_cache_key = None
 
-        cache_key = (tuple(id(ly) for ly in layers), tuple(g_offsets))
+        cache_key = (
+            tuple(
+                (
+                    ly.mass.data_ptr(),
+                    ly.attn_ema.data_ptr(),
+                    ly.monopoly_steps.data_ptr(),
+                    ly.valid_mask.data_ptr(),
+                )
+                for ly in layers
+            ),
+            tuple(g_offsets),
+        )
         if self.pool._mono_cache_key != cache_key:
             ptrs_cpu = self.pool.mono_ptrs_cpu
             goff_cpu = self.pool.mono_goff_cpu

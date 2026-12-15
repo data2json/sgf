@@ -245,3 +245,223 @@ def test_vllm_sgf_session_pool_and_forward() -> None:
     )
     with pytest.raises(RuntimeError, match="SGF state desync"):
         impl.forward(None, q_d, k_d, v_d, None, bad_meta)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDAGraph absorber")
+def test_cudagraph_bulk_absorb_matches_step_by_step() -> None:
+    """Verify 16x CUDAGraph bulk absorption and ring-bypass match step-by-step absorption."""
+    from sgf.config import SGFConfig
+    from sgf.field import SGFFieldLayer
+    from sgf.vllm_backend import SGFAttentionImpl, SGFSessionPool
+
+    torch.manual_seed(20261215)
+    device = torch.device("cuda")
+    head_dim = 256
+    rotary_dim = 64
+    num_kv_heads = 2
+    cfg = SGFConfig(n_wells=384, bridge_size=64, window_size=384, recalled_max=256)
+    inv_freq = (
+        1.0 / (1_000_000.0 ** (torch.arange(0, rotary_dim, 2, dtype=torch.float64) / rotary_dim))
+    ).to(dtype=torch.float32, device=device)
+
+    pool = SGFSessionPool(
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        inv_freq=inv_freq,
+        sgf_config=cfg,
+        device=device,
+        dtype=torch.bfloat16,
+        anchor_target=64,
+    )
+
+    # 1. Direct `absorb_bulk_stream` (2 CUDAGraph 16x64 replays + 3 tail steps = 2,240 tokens)
+    ly_bulk = SGFFieldLayer(num_kv_heads, head_dim, cfg, device=device, dtype=torch.bfloat16)
+    ly_ref = SGFFieldLayer(num_kv_heads, head_dim, cfg, device=device, dtype=torch.bfloat16)
+
+    k_init = torch.randn(num_kv_heads, 384, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    v_init = torch.randn(num_kv_heads, 384, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    pos_init = torch.arange(0, 384, device=device, dtype=torch.float32)
+    ly_bulk.bulk_init_wells(k_init, v_init, pos_init)
+    ly_ref.bulk_init_wells(k_init, v_init, pos_init)
+
+    n_steps = 35  # 35 * 64 = 2,240 tokens = 2 * 1,024 + 3 * 64
+    m_tot = n_steps * cfg.bridge_size
+    k_seq = torch.randn(num_kv_heads, m_tot, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    v_seq = torch.randn(num_kv_heads, m_tot, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    pos_seq = torch.arange(384, 384 + m_tot, device=device, dtype=torch.float32)
+
+    pool.absorb_bulk_stream(ly_bulk, k_seq, v_seq, pos_seq)
+    assert pool._bulk16_graph is not None
+
+    for s in range(n_steps):
+        c0 = s * cfg.bridge_size
+        c1 = c0 + cfg.bridge_size
+        ly_ref.absorb_tokens(k_seq[:, c0:c1, :], v_seq[:, c0:c1, :], pos_seq[c0:c1])
+
+    assert torch.equal(ly_bulk.valid_mask, ly_ref.valid_mask)
+    assert torch.equal(ly_bulk.topic_id, ly_ref.topic_id)
+    assert torch.allclose(ly_bulk.mass, ly_ref.mass, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(ly_bulk.pos, ly_ref.pos, atol=1e-4, rtol=1e-5)
+    assert torch.allclose(ly_bulk.kappa, ly_ref.kappa, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(ly_bulk.nu, ly_ref.nu, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(
+        ly_bulk.mass.sum(dim=-1),
+        torch.full((num_kv_heads,), float(384 + m_tot), device=device),
+        atol=1e-2,
+    )
+
+    # 2. Ring-bypass + CUDAGraph continuation in `_ingest_single_layer` vs `< window_size` steps
+    impl = SGFAttentionImpl(
+        num_heads=8,
+        head_size=head_dim,
+        scale=1.0 / math.sqrt(head_dim),
+        num_kv_heads=num_kv_heads,
+        pool=pool,
+        layer_idx=0,
+    )
+    ly_fast = pool.get_or_create(0, "fast-stream")
+    ly_step = pool.get_or_create(0, "step-stream")
+
+    total_stream = 832 + 100 + 2500
+    k_stream = (
+        torch.randn(num_kv_heads, total_stream, head_dim, device=device, dtype=torch.bfloat16)
+        * 0.25
+    )
+    v_stream = (
+        torch.randn(num_kv_heads, total_stream, head_dim, device=device, dtype=torch.bfloat16)
+        * 0.25
+    )
+
+    # Seed both streams identically and advance by 100 tokens so window_head != 0 and bridge_len > 0
+    impl._ingest_single_layer(
+        ly_fast, k_stream[:, :832, :], v_stream[:, :832, :], k_is_pre_rope=True
+    )
+    impl._ingest_single_layer(
+        ly_step, k_stream[:, :832, :], v_stream[:, :832, :], k_is_pre_rope=True
+    )
+    impl._ingest_single_layer(
+        ly_fast, k_stream[:, 832:932, :], v_stream[:, 832:932, :], k_is_pre_rope=True
+    )
+    impl._ingest_single_layer(
+        ly_step, k_stream[:, 832:932, :], v_stream[:, 832:932, :], k_is_pre_rope=True
+    )
+    assert ly_fast.window_head == 100
+    assert ly_fast.bridge_len == 36
+
+    # Fast stream ingests 2,500 tokens in one call (ring-bypass + 2 CUDAGraph replays + rem bridge);
+    # Step stream ingests the same 2,500 tokens in 25 slices of 100 (< window_size=384).
+    impl._ingest_single_layer(
+        ly_fast, k_stream[:, 932:, :], v_stream[:, 932:, :], k_is_pre_rope=True
+    )
+    for c0 in range(932, total_stream, 100):
+        c1 = min(c0 + 100, total_stream)
+        impl._ingest_single_layer(
+            ly_step, k_stream[:, c0:c1, :], v_stream[:, c0:c1, :], k_is_pre_rope=True
+        )
+
+    assert ly_fast.total_tokens == ly_step.total_tokens == total_stream
+    assert ly_fast.bridge_len == ly_step.bridge_len
+    b_rem = ly_fast.bridge_len
+    assert torch.equal(ly_fast.valid_mask, ly_step.valid_mask)
+    assert torch.allclose(ly_fast.mass, ly_step.mass, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(ly_fast.kappa, ly_step.kappa, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(ly_fast.nu, ly_step.nu, atol=1e-3, rtol=1e-3)
+    assert torch.equal(ly_fast.anchor_k, ly_step.anchor_k)
+    assert torch.equal(ly_fast.anchor_v, ly_step.anchor_v)
+    assert torch.equal(ly_fast.bridge_k[:, :b_rem, :], ly_step.bridge_k[:, :b_rem, :])
+    assert torch.equal(ly_fast.bridge_v[:, :b_rem, :], ly_step.bridge_v[:, :b_rem, :])
+
+    def _chronological_window(ly: SGFFieldLayer) -> tuple[torch.Tensor, torch.Tensor]:
+        w = ly.window_len
+        h = ly.window_head
+        wk = torch.cat((ly.window_k[:, h:w, :], ly.window_k[:, :h, :]), dim=1)
+        wv = torch.cat((ly.window_v[:, h:w, :], ly.window_v[:, :h, :]), dim=1)
+        return wk, wv
+
+    wk_fast, wv_fast = _chronological_window(ly_fast)
+    wk_step, wv_step = _chronological_window(ly_step)
+    assert torch.equal(wk_fast, wk_step)
+    assert torch.equal(wv_fast, wv_step)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for LSE monopoly kernel")
+def test_monopoly_cache_key_safe_on_layer_release() -> None:
+    """Verify `_mono_cache_key` uses `mass.data_ptr()` and invalidates cleanly on slot release."""
+    from types import SimpleNamespace
+
+    from sgf.config import SGFConfig
+    from sgf.vllm_backend import SGFAttentionImpl, SGFSessionPool
+
+    torch.manual_seed(99)
+    device = torch.device("cuda")
+    head_dim = 128
+    inv_freq = (
+        1.0 / (1_000_000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float64) / head_dim))
+    ).to(dtype=torch.float32, device=device)
+    cfg = SGFConfig(n_wells=64, bridge_size=16, window_size=32, recalled_max=16)
+
+    pool = SGFSessionPool(
+        num_kv_heads=2,
+        head_dim=head_dim,
+        inv_freq=inv_freq,
+        sgf_config=cfg,
+        device=device,
+        dtype=torch.bfloat16,
+        anchor_target=8,
+        preallocate_slots=False,
+    )
+    impl = SGFAttentionImpl(
+        num_heads=8,
+        head_size=head_dim,
+        scale=1.0 / math.sqrt(head_dim),
+        num_kv_heads=2,
+        pool=pool,
+        layer_idx=0,
+    )
+
+    # Prefill past anchor + window (8 + 32 = 40) so gist wells are active, then run 1 decode step
+    q_p = torch.randn(96, 8, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    k_p = torch.randn(96, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    v_p = torch.randn(96, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    impl.forward(None, q_p, k_p, v_p, None, SimpleNamespace(req_ids=["old"], query_lens=[96]))
+
+    q_1 = torch.randn(1, 8, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    k_1 = torch.randn(1, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    v_1 = torch.randn(1, 2, head_dim, device=device, dtype=torch.bfloat16) * 0.25
+    impl.forward(None, q_1, k_1, v_1, None, SimpleNamespace(req_ids=["old"], query_lens=[1]))
+
+    ly_old = pool.get_or_create(0, "old")
+    old_ptrs = (
+        ly_old.mass.data_ptr(),
+        ly_old.attn_ema.data_ptr(),
+        ly_old.monopoly_steps.data_ptr(),
+        ly_old.valid_mask.data_ptr(),
+    )
+    old_mass_shape = tuple(ly_old.mass.shape)
+    assert pool._mono_cache_key == ((old_ptrs,), (8,))
+    assert int(pool.mono_ptrs_gpu[0, 0].item()) == old_ptrs[0]
+
+    # Release request: `_mono_cache_key` must be cleared immediately
+    del ly_old
+    pool.release_request("old")
+    assert pool._mono_cache_key is None
+
+    # Hold same-bin tensors in the CUDA caching allocator so the new layer gets distinct addresses
+    _blockers = [torch.empty(old_mass_shape, dtype=torch.float32, device=device) for _ in range(4)]
+
+    impl.forward(None, q_p, k_p, v_p, None, SimpleNamespace(req_ids=["new"], query_lens=[96]))
+    impl.forward(None, q_1, k_1, v_1, None, SimpleNamespace(req_ids=["new"], query_lens=[1]))
+
+    ly_new = pool.get_or_create(0, "new")
+    new_ptrs = (
+        ly_new.mass.data_ptr(),
+        ly_new.attn_ema.data_ptr(),
+        ly_new.monopoly_steps.data_ptr(),
+        ly_new.valid_mask.data_ptr(),
+    )
+    assert new_ptrs != old_ptrs
+    assert pool._mono_cache_key == ((new_ptrs,), (8,))
+    assert int(pool.mono_ptrs_gpu[0, 0].item()) == new_ptrs[0]
+    assert int(pool.mono_ptrs_gpu[0, 1].item()) == new_ptrs[1]
+    assert float(ly_new.attn_ema.sum().item()) > 0.0
+    assert len(_blockers) == 4
