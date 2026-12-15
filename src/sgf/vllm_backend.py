@@ -67,6 +67,34 @@ _WARMED_DEC_TAIL_KERNELS: set[tuple[int, int, torch.dtype]] = set()
 _WARMED_ATTN_MONO_KERNELS: set[tuple[int, int, int, int, torch.dtype]] = set()
 _WARMED_GIST_ROPE_KERNELS: set[tuple[int, int, torch.dtype]] = set()
 _WARMED_INV_ROPE_KERNELS: set[tuple[int, int, torch.dtype]] = set()
+_WARMED_SHIFT_SCALAR_KERNELS: set[tuple[int, torch.dtype]] = set()
+
+
+@triton.jit  # type: ignore[untyped-decorator]
+def _sgf_shift_rope_inplace_2d_kernel(  # type: ignore[no-untyped-def]
+    X_ptr,
+    Cos_ptr,
+    Sin_ptr,
+    stride_row,
+    n_rows,
+    HALF_ROT: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+) -> None:
+    pid = tl.program_id(0)
+    offs_half = tl.arange(0, HALF_ROT)
+    c1 = tl.load(Cos_ptr + offs_half).to(tl.float32)
+    s1 = tl.load(Sin_ptr + offs_half).to(tl.float32)
+
+    for dr in tl.static_range(0, BLOCK_R):
+        row = pid * BLOCK_R + dr
+        if row < n_rows:
+            base = X_ptr + row * stride_row
+            x1 = tl.load(base + offs_half).to(tl.float32)
+            x2 = tl.load(base + HALF_ROT + offs_half).to(tl.float32)
+            y1 = (x1 * c1 - x2 * s1).to(X_ptr.dtype.element_ty)
+            y2 = (x2 * c1 + x1 * s1).to(X_ptr.dtype.element_ty)
+            tl.store(base + offs_half, y1)
+            tl.store(base + HALF_ROT + offs_half, y2)
 
 
 @triton.jit  # type: ignore[untyped-decorator]
@@ -220,13 +248,14 @@ def _sgf_gist_rope_and_bias_into_kernel(  # type: ignore[no-untyped-def]
 
 
 @triton.jit  # type: ignore[untyped-decorator]
-def _sgf_gist_attn_from_lse_kernel(  # type: ignore[no-untyped-def]
+def _sgf_fused_lse_monopoly_kernel(  # type: ignore[no-untyped-def]
     QLast_ptr,
     KRead_ptr,
     Bias_ptr,
     LSE_ptr,
     GOff_ptr,
-    OutAttn_ptr,
+    PtrTable_ptr,
+    GistAttn_ptr,
     stride_qb,
     stride_qh,
     stride_kb,
@@ -236,65 +265,50 @@ def _sgf_gist_attn_from_lse_kernel(  # type: ignore[no-untyped-def]
     stride_bh,
     stride_lseb,
     stride_lseh,
-    stride_ob,
-    stride_oh,
-    cap,
-    sm_scale,
-    HEAD_DIM: tl.constexpr,
-    GROUPS: tl.constexpr,
-    BLOCK_C_TILE: tl.constexpr,
-) -> None:
-    pid_c = tl.program_id(0)
-    pid_h = tl.program_id(1)
-    pid_b = tl.program_id(2)
-
-    offs_c = pid_c * BLOCK_C_TILE + tl.arange(0, BLOCK_C_TILE)
-    c_mask = offs_c < cap
-    offs_d = tl.arange(0, HEAD_DIM)
-
-    g_off = tl.load(GOff_ptr + pid_b).to(tl.int32)
-    col_idx = g_off + offs_c
-
-    k_base = KRead_ptr + pid_b * stride_kb + pid_h * stride_kh
-    k_tile = tl.load(
-        k_base + col_idx[:, None] * stride_kn + offs_d[None, :],
-        mask=c_mask[:, None],
-        other=0.0,
-    ).to(tl.float32)
-    b_tile = tl.load(
-        Bias_ptr + pid_b * stride_bb + pid_h * stride_bh + col_idx,
-        mask=c_mask,
-        other=float("-inf"),
-    ).to(tl.float32)
-    valid_b = c_mask & (b_tile > -1.0e30)
-
-    prob_sum = tl.zeros((BLOCK_C_TILE,), dtype=tl.float32)
-    for g in tl.static_range(0, GROUPS):
-        h_q = pid_h * GROUPS + g
-        q_g = tl.load(QLast_ptr + pid_b * stride_qb + h_q * stride_qh + offs_d).to(tl.float32)
-        lse_g = tl.load(LSE_ptr + pid_b * stride_lseb + h_q * stride_lseh).to(tl.float32)
-        scores_g = tl.sum(k_tile * q_g[None, :], axis=1) * sm_scale + b_tile
-        p_g = tl.where(valid_b & (lse_g < 1.0e30), tl.exp(scores_g - lse_g), 0.0)
-        prob_sum += p_g
-
-    out_ptrs = OutAttn_ptr + pid_b * stride_ob + pid_h * stride_oh + offs_c
-    tl.store(out_ptrs, prob_sum * (1.0 / GROUPS), mask=c_mask)
-
-
-@triton.jit  # type: ignore[untyped-decorator]
-def _sgf_monopoly_batch_inplace_kernel(  # type: ignore[no-untyped-def]
-    PtrTable_ptr,
-    GistAttn_ptr,
     stride_ab,
     stride_ah,
     cap,
+    sm_scale,
     decay,
     mono_thresh,
     mono_max_steps,
+    HEAD_DIM: tl.constexpr,
+    GROUPS: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    BLOCK_TILE: tl.constexpr,
 ) -> None:
     pid_h = tl.program_id(0)
     pid_b = tl.program_id(1)
+
+    offs_d = tl.arange(0, HEAD_DIM)
+    g_off = tl.load(GOff_ptr + pid_b).to(tl.int32)
+    k_base = KRead_ptr + pid_b * stride_kb + pid_h * stride_kh
+    b_base = Bias_ptr + pid_b * stride_bb + pid_h * stride_bh
+    a_base = GistAttn_ptr + pid_b * stride_ab + pid_h * stride_ah
+
+    for start_c in range(0, cap, BLOCK_TILE):
+        offs_t = start_c + tl.arange(0, BLOCK_TILE)
+        t_mask = offs_t < cap
+        col_idx = g_off + offs_t
+        k_tile = tl.load(
+            k_base + col_idx[:, None] * stride_kn + offs_d[None, :],
+            mask=t_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        b_tile = tl.load(b_base + col_idx, mask=t_mask, other=float("-inf")).to(tl.float32)
+        valid_b = t_mask & (b_tile > -1.0e30)
+
+        prob_sum = tl.zeros((BLOCK_TILE,), dtype=tl.float32)
+        for g in tl.static_range(0, GROUPS):
+            h_q = pid_h * GROUPS + g
+            q_g = tl.load(QLast_ptr + pid_b * stride_qb + h_q * stride_qh + offs_d).to(tl.float32)
+            lse_g = tl.load(LSE_ptr + pid_b * stride_lseb + h_q * stride_lseh).to(tl.float32)
+            scores_g = tl.sum(k_tile * q_g[None, :], axis=1) * sm_scale + b_tile
+            p_g = tl.where(valid_b & (lse_g < 1.0e30), tl.exp(scores_g - lse_g), 0.0)
+            prob_sum += p_g
+        tl.store(a_base + offs_t, prob_sum * (1.0 / GROUPS), mask=t_mask)
+
+    tl.debug_barrier()
 
     t_base = PtrTable_ptr + pid_b * 4
     mass_ptr = tl.load(t_base + 0).to(tl.pointer_type(tl.float32))
@@ -309,11 +323,7 @@ def _sgf_monopoly_batch_inplace_kernel(  # type: ignore[no-untyped-def]
     v_i8 = tl.load(valid_ptr + base, mask=mask, other=0)
     valid = mask & (v_i8 != 0)
 
-    step_attn = tl.load(
-        GistAttn_ptr + pid_b * stride_ab + pid_h * stride_ah + offs,
-        mask=valid,
-        other=0.0,
-    ).to(tl.float32)
+    step_attn = tl.load(a_base + offs, mask=valid, other=0.0).to(tl.float32)
     ema = tl.load(ema_ptr + base, mask=valid, other=0.0).to(tl.float32)
     m = tl.load(mass_ptr + base, mask=valid, other=0.0).to(tl.float32)
     steps = tl.load(steps_ptr + base, mask=valid, other=0).to(tl.int32)
@@ -480,6 +490,7 @@ class SGFSessionPool:
         dtype: torch.dtype = torch.bfloat16,
         anchor_target: int | None = None,
         max_resident_requests: int | None = None,
+        preallocate_slots: bool | None = None,
     ) -> None:
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
@@ -490,6 +501,14 @@ class SGFSessionPool:
         env_max_reqs = int(os.environ.get("SGF_VLLM_MAX_REQUESTS", "64"))
         self.max_resident_requests: int = max(
             8, env_max_reqs if max_resident_requests is None else max_resident_requests
+        )
+        env_prealloc = os.environ.get("SGF_VLLM_PREALLOC", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        self.preallocate_slots: bool = (
+            env_prealloc if preallocate_slots is None else preallocate_slots
         )
         self.device = torch.device(device)
         self.dtype = dtype
@@ -633,6 +652,17 @@ class SGFSessionPool:
             self.dec_bias_buf.fill_(float("-inf"))
         self._layers: OrderedDict[tuple[int, str], SGFFieldLayer] = OrderedDict()
         self._free_layers: list[SGFFieldLayer] = []
+        if self.preallocate_slots:
+            for _ in range(self.max_resident_requests):
+                self._free_layers.append(
+                    SGFFieldLayer(
+                        num_kv_heads=self.num_kv_heads,
+                        head_dim=self.head_dim,
+                        config=self.sgf_config,
+                        device=self.device,
+                        dtype=self.dtype,
+                    )
+                )
         # Cached gist RoPE + bias keyed by (layer_idx, req_id) -> (version, cached_L, k_rot, b)
         self._gist_cache: dict[tuple[int, str], tuple[int, int, Tensor, Tensor]] = {}
         # Fast contiguous identity-regime slot pool (L <= S, anchor == 0, recalled == 0):
@@ -655,6 +685,49 @@ class SGFSessionPool:
         self._batch_prefill_field: SGFFieldLayer | None = None
         if self.device.type == "cuda":
             self.get_batch_prefill_field(8)
+
+        # Reusable contiguous bulk-ingest staging buffers & 16xB_max CUDA-graph macro-absorber
+        ingest_cap = self.sgf_config.bridge_size + self.sgf_config.window_size + 8192
+        self.ingest_k_buf: Tensor = torch.empty(
+            (num_kv_heads, ingest_cap, head_dim), dtype=dtype, device=self.device
+        )
+        self.ingest_v_buf: Tensor = torch.empty(
+            (num_kv_heads, ingest_cap, head_dim), dtype=dtype, device=self.device
+        )
+        self.ingest_pos_buf: Tensor = torch.empty(
+            (ingest_cap,), dtype=torch.float32, device=self.device
+        )
+        self._bulk16_graph: torch.cuda.CUDAGraph | None = None
+        self._bulk16_layer: SGFFieldLayer | None = None
+        self._bulk16_k: Tensor | None = None
+        self._bulk16_v: Tensor | None = None
+        self._bulk16_pos: Tensor | None = None
+        if (
+            self.device.type == "cuda"
+            and self.dtype in (torch.bfloat16, torch.float16)
+            and self.sgf_config.n_wells >= 256
+        ):
+            self._ensure_bulk16_cudagraph()
+
+        sh_warm_key = (half_rot, dtype)
+        if (
+            self.device.type == "cuda"
+            and half_rot in (16, 32, 64, 128)
+            and sh_warm_key not in _WARMED_SHIFT_SCALAR_KERNELS
+        ):
+            _WARMED_SHIFT_SCALAR_KERNELS.add(sh_warm_key)
+            dummy_sh = torch.zeros((65, head_dim), dtype=dtype, device=self.device)
+            for warm_nr in (16, 24, 65):
+                _sgf_shift_rope_inplace_2d_kernel[(triton.cdiv(warm_nr, 4),)](
+                    dummy_sh,
+                    self.cos_lut[0],
+                    self.sin_lut[0],
+                    dummy_sh.stride(0),
+                    warm_nr,
+                    HALF_ROT=half_rot,
+                    BLOCK_R=4,
+                    num_warps=4,
+                )
 
     def get_batch_prefill_field(self, min_reqs: int) -> SGFFieldLayer:
         """Return reusable multi-request `SGFFieldLayer` workspace (`>= min_reqs * H_kv` heads)."""
@@ -706,12 +779,169 @@ class SGFSessionPool:
         if delta_pos == 0:
             return x
         rdim = self.rotary_dim
+        half_rot = rdim // 2
         cos, sin = self._get_delta_cos_sin(delta_pos)
+        if x.is_cuda and half_rot in (16, 32, 64, 128) and x.shape[-1] == self.head_dim:
+            out = x.clone() if x.is_contiguous() else x.contiguous()
+            flat = out.view(-1, self.head_dim)
+            n_rows = int(flat.shape[0])
+            if n_rows > 0:
+                _sgf_shift_rope_inplace_2d_kernel[(triton.cdiv(n_rows, 4),)](
+                    flat,
+                    cos,
+                    sin,
+                    flat.stride(0),
+                    n_rows,
+                    HALF_ROT=half_rot,
+                    BLOCK_R=4,
+                    num_warps=4,
+                )
+            return out
         x_rot = x[..., :rdim].float()
         shifted = (x_rot * cos + _rotate_half(x_rot) * sin).to(dtype=x.dtype)
         if rdim == x.shape[-1]:
             return shifted
         return torch.cat((shifted, x[..., rdim:]), dim=-1)
+
+    def _ensure_bulk16_cudagraph(self) -> None:
+        """Capture a 16-step (`16 * bridge_size` tokens) CUDA graph for zero-CPU bulk absorption."""
+        if self._bulk16_graph is not None or self.device.type != "cuda":
+            return
+        b_max = self.sgf_config.bridge_size
+        chunk_16 = 16 * b_max
+        gl = SGFFieldLayer(
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            config=self.sgf_config,
+            device=self.device,
+            dtype=self.dtype,
+        )
+        n_w = self.sgf_config.n_wells
+        k_init = torch.zeros(
+            (self.num_kv_heads, n_w, self.head_dim), dtype=self.dtype, device=self.device
+        )
+        p_init = torch.arange(n_w, dtype=torch.float32, device=self.device)
+        gl.bulk_init_wells(k_init, k_init, p_init)
+
+        gk = torch.zeros(
+            (self.num_kv_heads, chunk_16, self.head_dim), dtype=self.dtype, device=self.device
+        )
+        gv = torch.zeros(
+            (self.num_kv_heads, chunk_16, self.head_dim), dtype=self.dtype, device=self.device
+        )
+        gp = torch.zeros((chunk_16,), dtype=torch.float32, device=self.device)
+
+        # Warmup on side stream before CUDAGraph capture
+        s = torch.cuda.Stream(device=self.device)  # type: ignore[no-untyped-call]
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            for step in range(16):
+                c0 = step * b_max
+                c1 = c0 + b_max
+                gl.absorb_tokens(gk[:, c0:c1, :], gv[:, c0:c1, :], gp[c0:c1])
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=s):
+                for step in range(16):
+                    c0 = step * b_max
+                    c1 = c0 + b_max
+                    gl.absorb_tokens(gk[:, c0:c1, :], gv[:, c0:c1, :], gp[c0:c1])
+        torch.cuda.current_stream(self.device).wait_stream(s)
+
+        self._bulk16_layer = gl
+        self._bulk16_k = gk
+        self._bulk16_v = gv
+        self._bulk16_pos = gp
+        self._bulk16_graph = graph
+
+    def absorb_bulk_stream(
+        self,
+        layer: SGFFieldLayer,
+        k_seq: Tensor,
+        v_seq: Tensor,
+        pos_seq: Tensor,
+    ) -> None:
+        """Absorb `M` pre-RoPE tokens (`M % bridge_size == 0`) with 16x CUDAGraph acceleration."""
+        b_max = self.sgf_config.bridge_size
+        n_w = self.sgf_config.n_wells
+        m_tot = int(k_seq.shape[1])
+        cur = 0
+
+        # Ensure layer has reached steady-state `_max_active_wells == n_wells` & `_free_idx_valid`
+        while cur < m_tot and (layer._max_active_wells < n_w or not layer._free_idx_valid):
+            end = min(cur + b_max, m_tot)
+            layer.absorb_tokens(k_seq[:, cur:end, :], v_seq[:, cur:end, :], pos_seq[cur:end])
+            cur = end
+
+        chunk_16 = 16 * b_max
+        can_use_graph = (
+            (m_tot - cur) >= chunk_16
+            and self.device.type == "cuda"
+            and self.dtype in (torch.bfloat16, torch.float16)
+            and layer.sink_token_lut is None
+            and torch.cuda.get_sync_debug_mode() == 0
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if can_use_graph:
+            self._ensure_bulk16_cudagraph()
+            gl = self._bulk16_layer
+            gk = self._bulk16_k
+            gv = self._bulk16_v
+            gp = self._bulk16_pos
+            graph = self._bulk16_graph
+            if (
+                gl is not None
+                and gk is not None
+                and gv is not None
+                and gp is not None
+                and graph is not None
+            ):
+                gl.kappa.copy_(layer.kappa)
+                gl.nu.copy_(layer.nu)
+                gl.mass.copy_(layer.mass)
+                gl.pos.copy_(layer.pos)
+                gl.attn_ema.copy_(layer.attn_ema)
+                gl.monopoly_steps.copy_(layer.monopoly_steps)
+                gl.topic_id.copy_(layer.topic_id)
+                gl.valid_mask.copy_(layer.valid_mask)
+                gl.codebook.copy_(layer.codebook)
+                gl._codebook_tc.copy_(layer._codebook_tc)
+                gl._codebook_inv_norm.copy_(layer._codebook_inv_norm)
+                gl.codebook_initialized.copy_(layer.codebook_initialized)
+                gl._free_idx_buf.copy_(layer._free_idx_buf)
+                gl._free_idx_valid = True
+                gl._max_active_wells = n_w
+
+                n_replays = 0
+                while cur + chunk_16 <= m_tot:
+                    gk.copy_(k_seq[:, cur : cur + chunk_16, :])
+                    gv.copy_(v_seq[:, cur : cur + chunk_16, :])
+                    gp.copy_(pos_seq[cur : cur + chunk_16])
+                    graph.replay()
+                    cur += chunk_16
+                    n_replays += 1
+
+                layer.kappa.copy_(gl.kappa)
+                layer.nu.copy_(gl.nu)
+                layer.mass.copy_(gl.mass)
+                layer.pos.copy_(gl.pos)
+                layer.attn_ema.copy_(gl.attn_ema)
+                layer.monopoly_steps.copy_(gl.monopoly_steps)
+                layer.topic_id.copy_(gl.topic_id)
+                layer.valid_mask.copy_(gl.valid_mask)
+                layer.codebook.copy_(gl.codebook)
+                layer._codebook_tc.copy_(gl._codebook_tc)
+                layer._codebook_inv_norm.copy_(gl._codebook_inv_norm)
+                layer.codebook_initialized.copy_(gl.codebook_initialized)
+                layer._free_idx_buf.copy_(gl._free_idx_buf)
+                layer._free_idx_valid = True
+                layer._max_active_wells = n_w
+                layer.has_gist = True
+                layer.gist_version += n_replays * 16
+
+        while cur < m_tot:
+            end = min(cur + b_max, m_tot)
+            layer.absorb_tokens(k_seq[:, cur:end, :], v_seq[:, cur:end, :], pos_seq[cur:end])
+            cur = end
 
     def shift_rope_batch_deltas(self, x: Tensor, deltas: list[int]) -> Tensor:
         """Apply per-request shifts `deltas` (`len == B`) across `x` (`[B, H, D_h]`)."""
@@ -995,10 +1225,15 @@ class SGFSessionPool:
             self.id_bias_buf[self.id_slot_map[key]].fill_(float("-inf"))
 
     def release_request(self, req_id: str) -> None:
-        """Free all `SGFFieldLayer` slots owned by a finished request."""
+        """Free (or recycle when `preallocate_slots=True`) all slots owned by `req_id`."""
         to_del = [k for k in self._layers if k[1] == req_id]
         for k in to_del:
-            del self._layers[k]
+            old_ly = self._layers.pop(k)
+            if self.preallocate_slots and (
+                len(self._layers) + len(self._free_layers) < self.max_resident_requests
+            ):
+                old_ly.reset()
+                self._free_layers.append(old_ly)
             self._gist_cache.pop(k, None)
         for idx, owner in enumerate(self.dec_slot_owner):
             if owner is not None and owner[1] == req_id:
@@ -1010,6 +1245,12 @@ class SGFSessionPool:
 
     def total_resident_bytes(self) -> int:
         return sum(layer.resident_bytes() for layer in self._layers.values())
+
+    def total_pool_bytes(self) -> int:
+        """Total bytes across both active `_layers` and pre-allocated `_free_layers`."""
+        return self.total_resident_bytes() + sum(
+            layer.resident_bytes() for layer in self._free_layers
+        )
 
 
 class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
@@ -1137,7 +1378,7 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                     self.pool.dec_bias_buf[:2, :, :k_w],
                     sm_scale=self.scale,
                 )
-        for q_w in (1, 2, 32):
+        for q_w in (1, 2, 32, 33):
             qc = torch.zeros(
                 (1, self.num_heads, q_w, self.head_size),
                 dtype=self.pool.dtype,
@@ -1170,12 +1411,12 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
         )
         dummy_ly.has_gist = True
         self._update_monopoly_from_lse(
-            [dummy_ly],
-            q1[:1, :, 0, :],
-            self.pool.dec_k_buf[:1, :, : max(64, c), :],
-            self.pool.dec_bias_buf[:1, :, : max(64, c)],
-            self.pool.lse_buf[:1, : self.num_heads],
-            [0],
+            [dummy_ly, dummy_ly],
+            self.pool.q_shift_buf[:2, : self.num_heads, :],
+            self.pool.dec_k_buf[:2, :, : max(64, c), :],
+            self.pool.dec_bias_buf[:2, :, : max(64, c)],
+            self.pool.lse_buf[:2, : self.num_heads],
+            [0, 0],
         )
         half_rot = self.pool.rotary_dim // 2
         if half_rot in (16, 32, 64, 128):
@@ -1481,6 +1722,16 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
                 true_pos[a_target : a_target + n_init],
             )
             cur = a_target + n_init
+            rem_init = n_gist_end - cur
+            full_init = (rem_init // b_max) * b_max
+            if full_init > 0:
+                self.pool.absorb_bulk_stream(
+                    layer,
+                    k_all_pre[:, cur : cur + full_init, :],
+                    v_cur[:, cur : cur + full_init, :],
+                    true_pos[cur : cur + full_init],
+                )
+                cur += full_init
             while cur < n_gist_end:
                 end = min(cur + b_max, n_gist_end)
                 layer.absorb_tokens(
@@ -1514,6 +1765,81 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             true_pos = torch.arange(
                 layer.total_tokens, t_end, device=self.pool.device, dtype=torch.float32
             )
+
+        # Direct ring-bypass fast path for large continuation chunks (eliminates ~18K .copy_())
+        if (
+            layer.anchor_len == a_target
+            and layer.window_len == w_max
+            and not layer.tail_is_post_rope
+            and layer.sink_token_lut is None
+            and q_len >= w_max
+        ):
+            b_cur = layer.bridge_len
+            n_new_evict = q_len - w_max
+            m_evict = b_cur + w_max + n_new_evict
+            if m_evict > self.pool.ingest_k_buf.shape[1]:
+                new_ic = max(m_evict, self.pool.ingest_k_buf.shape[1] * 2)
+                self.pool.ingest_k_buf = torch.empty(
+                    (self.num_kv_heads, new_ic, self.head_size),
+                    dtype=self.pool.dtype,
+                    device=self.pool.device,
+                )
+                self.pool.ingest_v_buf = torch.empty(
+                    (self.num_kv_heads, new_ic, self.head_size),
+                    dtype=self.pool.dtype,
+                    device=self.pool.device,
+                )
+                self.pool.ingest_pos_buf = torch.empty(
+                    (new_ic,), dtype=torch.float32, device=self.pool.device
+                )
+
+            ik = self.pool.ingest_k_buf
+            iv = self.pool.ingest_v_buf
+            ip = self.pool.ingest_pos_buf
+            off_e = 0
+            if b_cur > 0:
+                ik[:, :b_cur, :].copy_(layer.bridge_k[:, :b_cur, :])
+                iv[:, :b_cur, :].copy_(layer.bridge_v[:, :b_cur, :])
+                ip[:b_cur].copy_(layer.bridge_pos[:b_cur])
+                off_e = b_cur
+            head = layer.window_head
+            if head == 0:
+                ik[:, off_e : off_e + w_max, :].copy_(layer.window_k[:, :w_max, :])
+                iv[:, off_e : off_e + w_max, :].copy_(layer.window_v[:, :w_max, :])
+                ip[off_e : off_e + w_max].copy_(layer.window_pos[:w_max])
+            else:
+                p1 = w_max - head
+                ik[:, off_e : off_e + p1, :].copy_(layer.window_k[:, head:w_max, :])
+                ik[:, off_e + p1 : off_e + w_max, :].copy_(layer.window_k[:, :head, :])
+                iv[:, off_e : off_e + p1, :].copy_(layer.window_v[:, head:w_max, :])
+                iv[:, off_e + p1 : off_e + w_max, :].copy_(layer.window_v[:, :head, :])
+                ip[off_e : off_e + p1].copy_(layer.window_pos[head:w_max])
+                ip[off_e + p1 : off_e + w_max].copy_(layer.window_pos[:head])
+            off_e += w_max
+            if n_new_evict > 0:
+                ik[:, off_e:m_evict, :].copy_(k_store[:, :n_new_evict, :])
+                iv[:, off_e:m_evict, :].copy_(v_cur[:, :n_new_evict, :])
+                ip[off_e:m_evict].copy_(true_pos[:n_new_evict])
+
+            rem_b = m_evict % b_max
+            m_absorb = m_evict - rem_b
+            if m_absorb > 0:
+                self.pool.absorb_bulk_stream(
+                    layer, ik[:, :m_absorb, :], iv[:, :m_absorb, :], ip[:m_absorb]
+                )
+            if rem_b > 0:
+                layer.bridge_k[:, :rem_b, :].copy_(ik[:, m_absorb:m_evict, :])
+                layer.bridge_v[:, :rem_b, :].copy_(iv[:, m_absorb:m_evict, :])
+                layer.bridge_pos[:rem_b].copy_(ip[m_absorb:m_evict])
+            layer.bridge_len = rem_b
+
+            layer.window_k[:, :w_max, :].copy_(k_store[:, n_new_evict:q_len, :])
+            layer.window_v[:, :w_max, :].copy_(v_cur[:, n_new_evict:q_len, :])
+            layer.window_pos[:w_max].copy_(true_pos[n_new_evict:q_len])
+            layer.window_len = w_max
+            layer.window_head = 0
+            layer.total_tokens += q_len
+            return
 
         cursor = 0
         if layer.anchor_len < a_target:
@@ -1785,13 +2111,14 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             self.pool._mono_cache_key = cache_key
 
         q_c = q_last_2d if q_last_2d.stride(-1) == 1 else q_last_2d.contiguous()
-        grid_g = (triton.cdiv(c, 16), self.num_kv_heads, bsz)
-        _sgf_gist_attn_from_lse_kernel[grid_g](
+        h_cfg = self.pool.sgf_config.heuristics
+        _sgf_fused_lse_monopoly_kernel[(self.num_kv_heads, bsz)](
             q_c,
             k_read,
             slot_bias,
             lse,
             self.pool.mono_goff_gpu,
+            self.pool.mono_ptrs_gpu,
             self.pool.gist_attn_buf,
             q_c.stride(0),
             q_c.stride(1),
@@ -1806,22 +2133,13 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             self.pool.gist_attn_buf.stride(1),
             c,
             self.scale,
-            HEAD_DIM=self.head_size,
-            GROUPS=groups,
-            BLOCK_C_TILE=16,
-            num_warps=4,
-        )
-        h_cfg = self.pool.sgf_config.heuristics
-        _sgf_monopoly_batch_inplace_kernel[(self.num_kv_heads, bsz)](
-            self.pool.mono_ptrs_gpu,
-            self.pool.gist_attn_buf,
-            self.pool.gist_attn_buf.stride(0),
-            self.pool.gist_attn_buf.stride(1),
-            c,
             h_cfg.attn_ema_decay,
             h_cfg.monopoly_attn_threshold,
             h_cfg.monopoly_max_steps,
+            HEAD_DIM=self.head_size,
+            GROUPS=groups,
             BLOCK_C=block_c,
+            BLOCK_TILE=16,
             num_warps=4,
         )
 
@@ -2375,6 +2693,8 @@ class SGFAttentionImpl(_VLLMAttentionImpl):  # type: ignore[misc]
             ly.topic_id.copy_(bf.topic_id[h0:h1])
             ly.valid_mask.copy_(bf.valid_mask[h0:h1])
             ly.codebook.copy_(bf.codebook[h0:h1])
+            ly._codebook_tc.copy_(bf._codebook_tc[h0:h1])
+            ly._codebook_inv_norm.copy_(bf._codebook_inv_norm[h0:h1])
             ly.codebook_initialized.copy_(bf.codebook_initialized[h0:h1])
             ly._free_idx_buf.copy_(bf._free_idx_buf[h0:h1])
             ly._free_idx_valid = bf._free_idx_valid

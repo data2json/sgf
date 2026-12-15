@@ -203,13 +203,117 @@ def _sgf_token_topic_and_scatter_kernel(  # type: ignore[no-untyped-def]
 
 
 @triton.jit  # type: ignore[untyped-decorator]
+def _sgf_tc_topic_and_scatter_kernel(  # type: ignore[no-untyped-def]
+    K_in_ptr,
+    V_in_ptr,
+    Pos_in_ptr,
+    TokenIds_ptr,
+    SinkLut_ptr,
+    CbTC_ptr,
+    CbInvNorm_ptr,
+    FreeIdx_ptr,
+    TopicSum_ptr,
+    TopicCnt_ptr,
+    Kappa_ptr,
+    Nu_ptr,
+    Mass_ptr,
+    Pos_ptr,
+    Attn_ptr,
+    Mono_ptr,
+    Topic_ptr,
+    Valid_ptr,
+    stride_kih,
+    stride_kim,
+    stride_kid,
+    stride_vih,
+    stride_vim,
+    stride_vid,
+    stride_pim,
+    stride_tid,
+    m,
+    cap,
+    free_stride,
+    vocab_size,
+    use_sink_filter,
+    cosine_eps,
+    HEAD_DIM: tl.constexpr,
+    K_TOPICS: tl.constexpr,
+) -> None:
+    pid_m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+
+    offs_m = pid_m * 16 + tl.arange(0, 16)
+    mask_m = offs_m < m
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_k = tl.arange(0, K_TOPICS)
+
+    k_tile = tl.load(
+        K_in_ptr + pid_h * stride_kih + offs_m[:, None] * stride_kim + offs_d[None, :] * stride_kid,
+        mask=mask_m[:, None],
+        other=0.0,
+    )
+    cb_base = CbTC_ptr + pid_h * K_TOPICS * HEAD_DIM
+    cb_tile = tl.load(cb_base + offs_k[:, None] * HEAD_DIM + offs_d[None, :])
+    cb_inv = tl.load(CbInvNorm_ptr + pid_h * K_TOPICS + offs_k).to(tl.float32)
+
+    k_f = k_tile.to(tl.float32)
+    k_inv = 1.0 / (tl.sqrt(tl.sum(k_f * k_f, axis=1)) + cosine_eps)
+    sims = tl.dot(k_tile, tl.trans(cb_tile)) * (k_inv[:, None] * cb_inv[None, :])
+    best_topics = tl.argmax(sims, axis=1, tie_break_left=True).to(tl.int32)
+
+    local_r = tl.arange(0, 16)
+    for r in range(0, 16):
+        row_m = pid_m * 16 + r
+        if row_m < m:
+            if use_sink_filter != 0:
+                tid = tl.load(TokenIds_ptr + row_m * stride_tid).to(tl.int64)
+                valid_tid = (tid >= 0) & (tid < vocab_size)
+                safe_tid = tl.where(valid_tid, tid, 0)
+                is_sink = tl.load(SinkLut_ptr + safe_tid, mask=valid_tid, other=False).to(tl.int1)
+                keep = ~is_sink
+            else:
+                keep = True
+
+            b_top = tl.sum(tl.where(local_r == r, best_topics, 0), axis=0)
+            k_row = tl.load(
+                K_in_ptr + pid_h * stride_kih + row_m * stride_kim + offs_d * stride_kid
+            )
+            v_row = tl.load(
+                V_in_ptr + pid_h * stride_vih + row_m * stride_vim + offs_d * stride_vid
+            )
+            pos_in = tl.load(Pos_in_ptr + row_m * stride_pim).to(tl.float32)
+
+            if keep:
+                sum_base = TopicSum_ptr + (pid_h * K_TOPICS + b_top) * HEAD_DIM
+                tl.atomic_add(sum_base + offs_d, k_row.to(tl.float32))
+                tl.atomic_add(TopicCnt_ptr + pid_h * K_TOPICS + b_top, 1.0)
+
+            dest = tl.load(FreeIdx_ptr + pid_h * free_stride + row_m).to(tl.int64)
+            if dest < cap:
+                s_dst = pid_h * cap + dest
+                tl.store(
+                    Kappa_ptr + s_dst * HEAD_DIM + offs_d, k_row.to(Kappa_ptr.dtype.element_ty)
+                )
+                tl.store(Nu_ptr + s_dst * HEAD_DIM + offs_d, v_row.to(Nu_ptr.dtype.element_ty))
+                tl.store(Mass_ptr + s_dst, tl.where(keep, 1.0, 0.0))
+                tl.store(Pos_ptr + s_dst, pos_in)
+                tl.store(Attn_ptr + s_dst, 0.0)
+                tl.store(Mono_ptr + s_dst, 0)
+                tl.store(Topic_ptr + s_dst, b_top.to(tl.int16))
+                tl.store(Valid_ptr + s_dst, keep)
+
+
+@triton.jit  # type: ignore[untyped-decorator]
 def _sgf_update_codebook_ema_kernel(  # type: ignore[no-untyped-def]
     Codebook_ptr,
+    CbTC_ptr,
+    CbInvNorm_ptr,
     CbInit_ptr,
     TopicSum_ptr,
     TopicCnt_ptr,
     k_topics,
     eta,
+    cosine_eps,
     HEAD_DIM: tl.constexpr,
 ) -> None:
     pid_t = tl.program_id(0)
@@ -230,6 +334,11 @@ def _sgf_update_codebook_ema_kernel(  # type: ignore[no-untyped-def]
         cb_old = tl.load(cb_ptrs).to(tl.float32)
         cb_new = tl.where(is_init, (1.0 - eta) * cb_old + eta * mean_k, mean_k)
         tl.store(cb_ptrs, cb_new)
+        cb_tc = cb_new.to(CbTC_ptr.dtype.element_ty)
+        tl.store(CbTC_ptr + idx_tk * HEAD_DIM + offs_d, cb_tc)
+        cb_tc_f = cb_tc.to(tl.float32)
+        inv_n = 1.0 / (tl.sqrt(tl.sum(cb_tc_f * cb_tc_f, axis=0)) + cosine_eps)
+        tl.store(CbInvNorm_ptr + idx_tk, inv_n)
         tl.store(init_ptr, True)
 
 
@@ -596,6 +705,10 @@ class SGFFieldLayer:
 
         # Online EMA topic codebook
         self.codebook: Tensor = torch.zeros((h, k_topics, d), dtype=torch.float32, device=device)
+        self._codebook_tc: Tensor = torch.zeros((h, k_topics, d), dtype=dtype, device=device)
+        self._codebook_inv_norm: Tensor = torch.zeros(
+            (h, k_topics), dtype=torch.float32, device=device
+        )
         self.codebook_initialized: Tensor = torch.zeros(
             (h, k_topics), dtype=torch.bool, device=device
         )
@@ -687,55 +800,98 @@ class SGFFieldLayer:
                 num_warps=4,
             )
             lut_w = self.sink_token_lut if self.sink_token_lut is not None else self.valid_mask
-            for warm_m in (0, 1):
-                # Warm both m%16==0 and m%16!=0 + unaligned slice pointer (m=0 writes nothing;
-                # m=1 gets reset immediately after warmup)
+            use_tc_topic = (
+                dtype in (torch.bfloat16, torch.float16) and k_topics == 64 and d in (64, 128, 256)
+            )
+            for warm_m in (0, 1, b_max):
                 p_view = self.bridge_pos[1:] if (warm_m == 1 and b_max > 1) else self.bridge_pos
                 k_view = self.bridge_k[:, 1:, :] if (warm_m == 1 and b_max > 1) else self.bridge_k
                 v_view = self.bridge_v[:, 1:, :] if (warm_m == 1 and b_max > 1) else self.bridge_v
-                _sgf_token_topic_and_scatter_kernel[(b_max, h)](
-                    k_view,
-                    v_view,
-                    p_view,
-                    self.bridge_token_ids,
-                    lut_w,
-                    self.codebook,
-                    self._free_idx_buf,
-                    self._topic_sum_buf,
-                    self._topic_cnt_buf,
-                    self.kappa,
-                    self.nu,
-                    self.mass,
-                    self.pos,
-                    self.attn_ema,
-                    self.monopoly_steps,
-                    self.topic_id,
-                    self.valid_mask,
-                    k_view.stride(0),
-                    k_view.stride(1),
-                    k_view.stride(2),
-                    v_view.stride(0),
-                    v_view.stride(1),
-                    v_view.stride(2),
-                    p_view.stride(0),
-                    self.bridge_token_ids.stride(0),
-                    warm_m,
-                    c,
-                    b_max,
-                    k_topics,
-                    0,
-                    0,
-                    config.heuristics.cosine_eps,
-                    HEAD_DIM=d,
-                    num_warps=4,
-                )
+                if use_tc_topic:
+                    _sgf_tc_topic_and_scatter_kernel[(max(1, triton.cdiv(warm_m, 16)), h)](
+                        k_view,
+                        v_view,
+                        p_view,
+                        self.bridge_token_ids,
+                        lut_w,
+                        self._codebook_tc,
+                        self._codebook_inv_norm,
+                        self._free_idx_buf,
+                        self._topic_sum_buf,
+                        self._topic_cnt_buf,
+                        self.kappa,
+                        self.nu,
+                        self.mass,
+                        self.pos,
+                        self.attn_ema,
+                        self.monopoly_steps,
+                        self.topic_id,
+                        self.valid_mask,
+                        k_view.stride(0),
+                        k_view.stride(1),
+                        k_view.stride(2),
+                        v_view.stride(0),
+                        v_view.stride(1),
+                        v_view.stride(2),
+                        p_view.stride(0),
+                        self.bridge_token_ids.stride(0),
+                        warm_m,
+                        c,
+                        b_max,
+                        0,
+                        0,
+                        config.heuristics.cosine_eps,
+                        HEAD_DIM=d,
+                        K_TOPICS=64,
+                        num_warps=4,
+                    )
+                else:
+                    _sgf_token_topic_and_scatter_kernel[(b_max, h)](
+                        k_view,
+                        v_view,
+                        p_view,
+                        self.bridge_token_ids,
+                        lut_w,
+                        self.codebook,
+                        self._free_idx_buf,
+                        self._topic_sum_buf,
+                        self._topic_cnt_buf,
+                        self.kappa,
+                        self.nu,
+                        self.mass,
+                        self.pos,
+                        self.attn_ema,
+                        self.monopoly_steps,
+                        self.topic_id,
+                        self.valid_mask,
+                        k_view.stride(0),
+                        k_view.stride(1),
+                        k_view.stride(2),
+                        v_view.stride(0),
+                        v_view.stride(1),
+                        v_view.stride(2),
+                        p_view.stride(0),
+                        self.bridge_token_ids.stride(0),
+                        warm_m,
+                        c,
+                        b_max,
+                        k_topics,
+                        0,
+                        0,
+                        config.heuristics.cosine_eps,
+                        HEAD_DIM=d,
+                        num_warps=4,
+                    )
             _sgf_update_codebook_ema_kernel[(k_topics, h)](
                 self.codebook,
+                self._codebook_tc,
+                self._codebook_inv_norm,
                 self.codebook_initialized,
                 self._topic_sum_buf,
                 self._topic_cnt_buf,
                 k_topics,
                 config.heuristics.topic_ema_rate,
+                config.heuristics.cosine_eps,
                 HEAD_DIM=d,
                 num_warps=4,
             )
@@ -796,6 +952,8 @@ class SGFFieldLayer:
             self._free_idx_buf.copy_(self._init_free_idx)
             self._free_idx_valid = True
             self.codebook.zero_()
+            self._codebook_tc.zero_()
+            self._codebook_inv_norm.zero_()
             self.codebook_initialized.fill_(False)
             self.mass.zero_()
             self.pos.zero_()
@@ -855,6 +1013,8 @@ class SGFFieldLayer:
         self.attn_ema[:h_use].zero_()
         self.monopoly_steps[:h_use].zero_()
         self.valid_mask[:h_use].fill_(False)
+        self._codebook_tc[:h_use].zero_()
+        self._codebook_inv_norm[:h_use].zero_()
         self.codebook_initialized[:h_use].fill_(False)
         self._topic_cnt_buf[:h_use].zero_()
         self._topic_sum_buf[:h_use].zero_()
@@ -913,6 +1073,9 @@ class SGFFieldLayer:
         ema_updated = (1.0 - eta) * self.codebook + eta * mean_k
         new_cb = torch.where(init_exp, ema_updated, mean_k)
         self.codebook.copy_(torch.where(has_update, new_cb, self.codebook))
+        self._codebook_tc.copy_(self.codebook.to(dtype=self.dtype))
+        cb_tc_f = self._codebook_tc.to(dtype=torch.float32)
+        self._codebook_inv_norm.copy_(1.0 / (torch.linalg.vector_norm(cb_tc_f, dim=-1) + eps))
         self.codebook_initialized.logical_or_(has_update.squeeze(-1))
 
         return best_topic.to(dtype=torch.int16)
@@ -975,49 +1138,96 @@ class SGFFieldLayer:
                     BLOCK_K=self._block_k_pow2,
                     num_warps=4,
                 )
-            _sgf_token_topic_and_scatter_kernel[(b_max, h_kv)](
-                k_pre,
-                v,
-                positions,
-                tid_t,
-                lut_t,
-                self.codebook,
-                self._free_idx_buf,
-                self._topic_sum_buf,
-                self._topic_cnt_buf,
-                self.kappa,
-                self.nu,
-                self.mass,
-                self.pos,
-                self.attn_ema,
-                self.monopoly_steps,
-                self.topic_id,
-                self.valid_mask,
-                k_pre.stride(0),
-                k_pre.stride(1),
-                k_pre.stride(2),
-                v.stride(0),
-                v.stride(1),
-                v.stride(2),
-                positions.stride(0),
-                tid_t.stride(0),
-                m,
-                c,
-                b_max,
-                k_topics,
-                vocab_sz,
-                use_sink,
-                self.config.heuristics.cosine_eps,
-                HEAD_DIM=self.head_dim,
-                num_warps=4,
-            )
+            if (
+                self.dtype in (torch.bfloat16, torch.float16)
+                and k_topics == 64
+                and self.head_dim in (64, 128, 256)
+                and k_pre.dtype == self.dtype
+            ):
+                _sgf_tc_topic_and_scatter_kernel[(triton.cdiv(m, 16), h_kv)](
+                    k_pre,
+                    v,
+                    positions,
+                    tid_t,
+                    lut_t,
+                    self._codebook_tc,
+                    self._codebook_inv_norm,
+                    self._free_idx_buf,
+                    self._topic_sum_buf,
+                    self._topic_cnt_buf,
+                    self.kappa,
+                    self.nu,
+                    self.mass,
+                    self.pos,
+                    self.attn_ema,
+                    self.monopoly_steps,
+                    self.topic_id,
+                    self.valid_mask,
+                    k_pre.stride(0),
+                    k_pre.stride(1),
+                    k_pre.stride(2),
+                    v.stride(0),
+                    v.stride(1),
+                    v.stride(2),
+                    positions.stride(0),
+                    tid_t.stride(0),
+                    m,
+                    c,
+                    b_max,
+                    vocab_sz,
+                    use_sink,
+                    self.config.heuristics.cosine_eps,
+                    HEAD_DIM=self.head_dim,
+                    K_TOPICS=64,
+                    num_warps=4,
+                )
+            else:
+                _sgf_token_topic_and_scatter_kernel[(b_max, h_kv)](
+                    k_pre,
+                    v,
+                    positions,
+                    tid_t,
+                    lut_t,
+                    self.codebook,
+                    self._free_idx_buf,
+                    self._topic_sum_buf,
+                    self._topic_cnt_buf,
+                    self.kappa,
+                    self.nu,
+                    self.mass,
+                    self.pos,
+                    self.attn_ema,
+                    self.monopoly_steps,
+                    self.topic_id,
+                    self.valid_mask,
+                    k_pre.stride(0),
+                    k_pre.stride(1),
+                    k_pre.stride(2),
+                    v.stride(0),
+                    v.stride(1),
+                    v.stride(2),
+                    positions.stride(0),
+                    tid_t.stride(0),
+                    m,
+                    c,
+                    b_max,
+                    k_topics,
+                    vocab_sz,
+                    use_sink,
+                    self.config.heuristics.cosine_eps,
+                    HEAD_DIM=self.head_dim,
+                    num_warps=4,
+                )
             _sgf_update_codebook_ema_kernel[(k_topics, h_kv)](
                 self.codebook,
+                self._codebook_tc,
+                self._codebook_inv_norm,
                 self.codebook_initialized,
                 self._topic_sum_buf,
                 self._topic_cnt_buf,
                 k_topics,
                 self.config.heuristics.topic_ema_rate,
+                self.config.heuristics.cosine_eps,
                 HEAD_DIM=self.head_dim,
                 num_warps=4,
             )
@@ -1097,49 +1307,96 @@ class SGFFieldLayer:
         ):
             self._topic_cnt_buf[:h_kv].zero_()
             lut_t = self.sink_token_lut if self.sink_token_lut is not None else self.valid_mask
-            _sgf_token_topic_and_scatter_kernel[(m, h_kv)](
-                k_pre,
-                v,
-                positions,
-                self.bridge_token_ids,
-                lut_t,
-                self.codebook,
-                self._bulk_idx_buf,
-                self._topic_sum_buf,
-                self._topic_cnt_buf,
-                self.kappa,
-                self.nu,
-                self.mass,
-                self.pos,
-                self.attn_ema,
-                self.monopoly_steps,
-                self.topic_id,
-                self.valid_mask,
-                k_pre.stride(0),
-                k_pre.stride(1),
-                k_pre.stride(2),
-                v.stride(0),
-                v.stride(1),
-                v.stride(2),
-                positions.stride(0),
-                self.bridge_token_ids.stride(0),
-                m,
-                c,
-                c,
-                k_topics,
-                0,
-                0,
-                self.config.heuristics.cosine_eps,
-                HEAD_DIM=self.head_dim,
-                num_warps=4,
-            )
+            if (
+                self.dtype in (torch.bfloat16, torch.float16)
+                and k_topics == 64
+                and self.head_dim in (64, 128, 256)
+                and k_pre.dtype == self.dtype
+            ):
+                _sgf_tc_topic_and_scatter_kernel[(triton.cdiv(m, 16), h_kv)](
+                    k_pre,
+                    v,
+                    positions,
+                    self.bridge_token_ids,
+                    lut_t,
+                    self._codebook_tc,
+                    self._codebook_inv_norm,
+                    self._bulk_idx_buf,
+                    self._topic_sum_buf,
+                    self._topic_cnt_buf,
+                    self.kappa,
+                    self.nu,
+                    self.mass,
+                    self.pos,
+                    self.attn_ema,
+                    self.monopoly_steps,
+                    self.topic_id,
+                    self.valid_mask,
+                    k_pre.stride(0),
+                    k_pre.stride(1),
+                    k_pre.stride(2),
+                    v.stride(0),
+                    v.stride(1),
+                    v.stride(2),
+                    positions.stride(0),
+                    self.bridge_token_ids.stride(0),
+                    m,
+                    c,
+                    c,
+                    0,
+                    0,
+                    self.config.heuristics.cosine_eps,
+                    HEAD_DIM=self.head_dim,
+                    K_TOPICS=64,
+                    num_warps=4,
+                )
+            else:
+                _sgf_token_topic_and_scatter_kernel[(m, h_kv)](
+                    k_pre,
+                    v,
+                    positions,
+                    self.bridge_token_ids,
+                    lut_t,
+                    self.codebook,
+                    self._bulk_idx_buf,
+                    self._topic_sum_buf,
+                    self._topic_cnt_buf,
+                    self.kappa,
+                    self.nu,
+                    self.mass,
+                    self.pos,
+                    self.attn_ema,
+                    self.monopoly_steps,
+                    self.topic_id,
+                    self.valid_mask,
+                    k_pre.stride(0),
+                    k_pre.stride(1),
+                    k_pre.stride(2),
+                    v.stride(0),
+                    v.stride(1),
+                    v.stride(2),
+                    positions.stride(0),
+                    self.bridge_token_ids.stride(0),
+                    m,
+                    c,
+                    c,
+                    k_topics,
+                    0,
+                    0,
+                    self.config.heuristics.cosine_eps,
+                    HEAD_DIM=self.head_dim,
+                    num_warps=4,
+                )
             _sgf_update_codebook_ema_kernel[(k_topics, h_kv)](
                 self.codebook,
+                self._codebook_tc,
+                self._codebook_inv_norm,
                 self.codebook_initialized,
                 self._topic_sum_buf,
                 self._topic_cnt_buf,
                 k_topics,
                 self.config.heuristics.topic_ema_rate,
+                self.config.heuristics.cosine_eps,
                 HEAD_DIM=self.head_dim,
                 num_warps=4,
             )

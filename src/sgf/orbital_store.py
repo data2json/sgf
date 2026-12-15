@@ -156,6 +156,51 @@ def extract_entity_and_attr(text: str) -> tuple[tuple[str, str] | None, tuple[st
     return ea_key, tuple(sorted(entities))
 
 
+def _segment_statements_with_ids(
+    text: str,
+    tokenizer: Any,
+    min_tokens: int = 4,
+    max_tokens: int = 96,
+) -> tuple[list[tuple[str, int, int, int]], list[str]]:
+    """Split text on sentence, line, and semicolon boundaries, returning spans and raw parts."""
+    raw_parts = [p.strip() for p in _SPLIT_RE.split(text) if p.strip()]
+    if not raw_parts:
+        return [], []
+
+    spans: list[tuple[str, int, int, int]] = []
+    tok_cursor = 0
+
+    if callable(tokenizer):
+        batch_out = tokenizer(raw_parts, add_special_tokens=False)
+        all_ids: list[list[int]] = batch_out["input_ids"]
+    else:
+        all_ids = [tokenizer.encode(part, add_special_tokens=False) for part in raw_parts]
+
+    for part_idx, (part, ids) in enumerate(zip(raw_parts, all_ids, strict=True)):
+        n_ids = len(ids)
+        if n_ids == 0:
+            continue
+
+        if n_ids <= max_tokens:
+            if n_ids >= min_tokens:
+                spans.append((part, tok_cursor, tok_cursor + n_ids, part_idx))
+            tok_cursor += n_ids
+        else:
+            # Sub-chunk overly long clauses into <= max_tokens spans
+            sub_start = 0
+            while sub_start < n_ids:
+                sub_end = min(sub_start + max_tokens, n_ids)
+                if sub_end - sub_start >= min_tokens:
+                    sub_text = tokenizer.decode(ids[sub_start:sub_end], skip_special_tokens=True)
+                    spans.append(
+                        (sub_text.strip(), tok_cursor + sub_start, tok_cursor + sub_end, part_idx)
+                    )
+                sub_start = sub_end
+            tok_cursor += n_ids
+
+    return spans, raw_parts
+
+
 def segment_statements(
     text: str,
     tokenizer: Any,
@@ -166,40 +211,13 @@ def segment_statements(
 
     Returns a list of `(span_text, tok_start, tok_end)` aligned to `tokenizer.encode(text)`.
     """
-    raw_parts = [p.strip() for p in _SPLIT_RE.split(text) if p.strip()]
-    if not raw_parts:
-        return []
-
-    spans: list[tuple[str, int, int]] = []
-    tok_cursor = 0
-
-    if callable(tokenizer):
-        batch_out = tokenizer(raw_parts, add_special_tokens=False)
-        all_ids: list[list[int]] = batch_out["input_ids"]
-    else:
-        all_ids = [tokenizer.encode(part, add_special_tokens=False) for part in raw_parts]
-
-    for part, ids in zip(raw_parts, all_ids, strict=True):
-        n_ids = len(ids)
-        if n_ids == 0:
-            continue
-
-        if n_ids <= max_tokens:
-            if n_ids >= min_tokens:
-                spans.append((part, tok_cursor, tok_cursor + n_ids))
-            tok_cursor += n_ids
-        else:
-            # Sub-chunk overly long clauses into <= max_tokens spans
-            sub_start = 0
-            while sub_start < n_ids:
-                sub_end = min(sub_start + max_tokens, n_ids)
-                if sub_end - sub_start >= min_tokens:
-                    sub_text = tokenizer.decode(ids[sub_start:sub_end], skip_special_tokens=True)
-                    spans.append((sub_text.strip(), tok_cursor + sub_start, tok_cursor + sub_end))
-                sub_start = sub_end
-            tok_cursor += n_ids
-
-    return spans
+    spans, _ = _segment_statements_with_ids(
+        text=text,
+        tokenizer=tokenizer,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+    )
+    return [(s, a, b) for s, a, b, _ in spans]
 
 
 @dataclass
@@ -458,12 +476,17 @@ class OrbitalStore:
         tokenizer: Any,
         preceding_context_text: str = "",
         track_word_freq: bool = False,
+        uniform_surprisal: float | None = None,
+        pretokenized_ids: list[int] | None = None,
     ) -> list[OrbitalRecord]:
         """Segment `text`, apply surprisal gate, and admit passing statements."""
         if track_word_freq:
-            self._word_freq.update(extract_content_tokens(text))
+            counts = Counter(_TOKEN_RE.findall(text.lower()))
+            for w in [k for k in counts if len(k) < 2 or k in _STOPWORDS]:
+                del counts[w]
+            self._word_freq.update(counts)
 
-        spans = segment_statements(
+        spans, _ = _segment_statements_with_ids(
             text=text,
             tokenizer=tokenizer,
             min_tokens=self.heuristics.statement_min_tokens,
@@ -472,36 +495,47 @@ class OrbitalStore:
         if not spans:
             return []
 
-        nll_cpu = token_surprisals.detach().to(device="cpu", dtype=torch.float32)
-        n_nll = int(nll_cpu.numel())
-        admitted: list[OrbitalRecord] = []
+        nll_list: list[float] | None = None
+        n_nll = 0
+        if uniform_surprisal is None:
+            nll_cpu = token_surprisals.detach().to(device="cpu", dtype=torch.float32)
+            nll_list = nll_cpu.tolist()
+            n_nll = len(nll_list)
 
-        # Track rolling preceding tokens for accurate 128-token local context
-        all_ids = tokenizer.encode(text, add_special_tokens=False)
-        prev_ids = (
-            tokenizer.encode(preceding_context_text, add_special_tokens=False)
-            if preceding_context_text
-            else []
-        )
+        admitted: list[OrbitalRecord] = []
+        all_ids: list[int] | None = pretokenized_ids
+        prev_ids: list[int] | None = None
         ctx_window = self.heuristics.preceding_context_tokens
         excerpt = text[:200]
 
-        for span_text, tok_start, tok_end in spans:
-            s_idx = min(tok_start, max(0, n_nll - 1))
-            e_idx = min(tok_end, n_nll)
-            if e_idx <= s_idx:
-                continue
-            seg_nll = nll_cpu[s_idx:e_idx]
-            max_nll = float(seg_nll.max().item())
-            mean_nll = float(seg_nll.mean().item())
+        for span_text, tok_start, tok_end, _ in spans:
+            if uniform_surprisal is not None:
+                max_nll = uniform_surprisal
+                mean_nll = uniform_surprisal
+            else:
+                assert nll_list is not None
+                s_idx = min(tok_start, max(0, n_nll - 1))
+                e_idx = min(tok_end, n_nll)
+                if e_idx <= s_idx:
+                    continue
+                seg = nll_list[s_idx:e_idx]
+                max_nll = max(seg)
+                mean_nll = sum(seg) / len(seg)
 
             if not should_admit_statement(max_nll, mean_nll, span_text, self.heuristics):
                 continue
 
-            # Build preceding_128tok_text from prev_ids + all_ids[:tok_start]
+            if all_ids is None:
+                all_ids = tokenizer.encode(text, add_special_tokens=False)
             if tok_start >= ctx_window:
                 ctx_ids = all_ids[tok_start - ctx_window : tok_start]
             else:
+                if prev_ids is None:
+                    prev_ids = (
+                        tokenizer.encode(preceding_context_text, add_special_tokens=False)
+                        if preceding_context_text
+                        else []
+                    )
                 need_prev = ctx_window - tok_start
                 ctx_ids = prev_ids[-need_prev:] + all_ids[:tok_start]
             ctx_text = tokenizer.decode(ctx_ids, skip_special_tokens=True) if ctx_ids else ""

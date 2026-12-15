@@ -126,6 +126,7 @@ def _sgf_merge_nn_kernel(  # type: ignore[no-untyped-def]
     HEAD_DIM: tl.constexpr,
     BLOCK_I: tl.constexpr,
     BLOCK_J: tl.constexpr,
+    USE_TC_DOT: tl.constexpr,
 ) -> None:
     pid_i = tl.program_id(0)
     pid_h = tl.program_id(1)
@@ -140,13 +141,15 @@ def _sgf_merge_nn_kernel(  # type: ignore[no-untyped-def]
     v_i = tl.load(Valid_ptr + s_off_i, mask=mask_i, other=False).to(tl.int1)
     active_i = mask_i & v_i
 
-    k_i = tl.load(
+    k_i_raw = tl.load(
         k_base + offs_i[:, None] * stride_kc + offs_d[None, :] * stride_kd,
         mask=active_i[:, None],
         other=0.0,
-    ).to(tl.float32)
-    norm_i = tl.sqrt(tl.sum(k_i * k_i, axis=1)) + cosine_eps
-    u_i = k_i / norm_i[:, None]
+    )
+    k_i_f = k_i_raw.to(tl.float32)
+    inv_norm_i = 1.0 / (tl.sqrt(tl.sum(k_i_f * k_i_f, axis=1)) + cosine_eps)
+    if not USE_TC_DOT:
+        u_i = k_i_f * inv_norm_i[:, None]
 
     m_i = tl.load(Mass_ptr + s_off_i, mask=active_i, other=0.0).to(tl.float32)
     a_i = tl.load(Attn_ptr + s_off_i, mask=active_i, other=0.0).to(tl.float32)
@@ -163,15 +166,23 @@ def _sgf_merge_nn_kernel(  # type: ignore[no-untyped-def]
         v_j = tl.load(Valid_ptr + s_off_j, mask=mask_j, other=False).to(tl.int1)
         active_j = mask_j & v_j
 
-        k_j = tl.load(
+        k_j_raw = tl.load(
             k_base + offs_j[:, None] * stride_kc + offs_d[None, :] * stride_kd,
             mask=active_j[:, None],
             other=0.0,
-        ).to(tl.float32)
-        norm_j = tl.sqrt(tl.sum(k_j * k_j, axis=1)) + cosine_eps
-        u_j = k_j / norm_j[:, None]
+        )
+        k_j_f = k_j_raw.to(tl.float32)
+        inv_norm_j = 1.0 / (tl.sqrt(tl.sum(k_j_f * k_j_f, axis=1)) + cosine_eps)
 
-        cos_ij = tl.dot(u_i, tl.trans(u_j), allow_tf32=False)
+        if USE_TC_DOT:
+            # Exact BF16/FP16 Tensor-Core MMA into FP32, normalized post-dot (< 1.5e-6 error)
+            cos_ij = tl.dot(k_i_raw, tl.trans(k_j_raw)) * (
+                inv_norm_i[:, None] * inv_norm_j[None, :]
+            )
+        else:
+            u_j = k_j_f * inv_norm_j[:, None]
+            cos_ij = tl.dot(u_i, tl.trans(u_j), allow_tf32=False)
+
         m_j = tl.load(Mass_ptr + s_off_j, mask=active_j, other=0.0).to(tl.float32)
         a_j = tl.load(Attn_ptr + s_off_j, mask=active_j, other=0.0).to(tl.float32)
         t_j = tl.load(Topic_ptr + s_off_j, mask=active_j, other=0).to(tl.int32)
@@ -229,7 +240,13 @@ def compute_merge_nearest_neighbors(
             if out_idx is not None
             else torch.empty((h_kv, cap), dtype=torch.int64, device=kappa.device)
         )
-        block = 16 if head_dim == 256 else 32
+        use_tc = kappa.dtype in (torch.bfloat16, torch.float16)
+        if use_tc:
+            block = 64
+            stages = 2
+        else:
+            block = 16 if head_dim == 256 else 32
+            stages = 1
         grid = (triton.cdiv(cap, block), h_kv)
         _sgf_merge_nn_kernel[grid](
             kappa,
@@ -252,7 +269,8 @@ def compute_merge_nearest_neighbors(
             HEAD_DIM=head_dim,
             BLOCK_I=block,
             BLOCK_J=block,
-            num_stages=1,
+            USE_TC_DOT=use_tc,
+            num_stages=stages,
             num_warps=4,
         )
         return nn_cost, nn_idx

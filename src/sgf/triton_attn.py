@@ -86,7 +86,40 @@ def _sgf_attn_fwd_kernel(  # type: ignore[no-untyped-def]
     v_base = V_ptr + pid_b * stride_vb + h_kv * stride_vh
     b_base = Bias_ptr + pid_b * stride_bb + h_kv * stride_bh
 
-    for start_n in range(0, k_len, BLOCK_N):
+    hi_n = tl.minimum(k_len, causal_start + (pid_m + 1) * BLOCK_M)
+    full_n = (tl.minimum(k_len, tl.maximum(causal_start + pid_m * BLOCK_M, 0)) // BLOCK_N) * BLOCK_N
+
+    # Phase 1: Unmasked prefix / strictly-past tiles (no bounds mask or causal check needed)
+    for start_n in range(0, full_n, BLOCK_N):
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        k_ptrs = k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd
+        v_ptrs = v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd
+        b_ptrs = b_base + offs_n * stride_bn
+
+        k_raw = tl.load(k_ptrs)
+        v_raw = tl.load(v_ptrs)
+        slot_bias = tl.load(b_ptrs).to(tl.float32)
+
+        if USE_TC_DOT:
+            qk = tl.dot(q, tl.trans(k_raw)) * sm_scale
+        else:
+            qk = tl.dot(q, tl.trans(k_raw.to(tl.float32)), allow_tf32=False) * sm_scale
+        qk = qk + slot_bias[None, :]
+
+        m_ij = tl.max(qk, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.where(m_i == float("-inf"), 0.0, tl.exp(m_i - m_new))
+        p = tl.where(m_new[:, None] == float("-inf"), 0.0, tl.exp(qk - m_new[:, None]))
+
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        if USE_TC_DOT:
+            acc = acc * alpha[:, None] + tl.dot(p.to(v_raw.dtype), v_raw)
+        else:
+            acc = acc * alpha[:, None] + tl.dot(p, v_raw.to(tl.float32), allow_tf32=False)
+        m_i = m_new
+
+    # Phase 2: Trailing 1-2 causal diagonal / boundary tiles
+    for start_n in range(full_n, hi_n, BLOCK_N):
         offs_n = start_n + tl.arange(0, BLOCK_N)
         n_mask = offs_n < k_len
 

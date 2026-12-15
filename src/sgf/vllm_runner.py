@@ -89,7 +89,11 @@ class SGFVLLMRunner:
         self.store.close()
 
     def _index_body_statements(
-        self, body_text: str, base_token_pos: int, approx_n_tokens: int | None = None
+        self,
+        body_text: str,
+        base_token_pos: int,
+        approx_n_tokens: int | None = None,
+        pretokenized_ids: list[int] | None = None,
     ) -> int:
         """Segment `body_text` into statements and admit structured spans into OrbitalStore.
 
@@ -104,18 +108,15 @@ class SGFVLLMRunner:
         )
         if n_tok <= 0:
             return base_token_pos
-        structured_payload_nll = torch.full(
-            (n_tok,),
-            self.config.heuristics.surprisal_mean_nats + 0.25,
-            dtype=torch.float32,
-        )
         self.store.ingest_text(
             text=body_text,
-            token_surprisals=structured_payload_nll,
+            token_surprisals=torch.empty(0, dtype=torch.float32),
             true_pos_start=base_token_pos,
             turn_id=self._turn_id,
             tokenizer=self.tokenizer,
             track_word_freq=True,
+            uniform_surprisal=self.config.heuristics.surprisal_mean_nats + 0.25,
+            pretokenized_ids=pretokenized_ids,
         )
         end_pos = base_token_pos + n_tok
         self.store.write_eof_frequency_summary(
