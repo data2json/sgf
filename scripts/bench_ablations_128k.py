@@ -1060,7 +1060,10 @@ def _write_reports(
         "# 128K Baselines, Gist Ablation, Paraphrased Queries & Real-Text Perplexity Log",
         "",
         f"- **Timestamp:** {ts}",
-        f"- **Git commit:** `{commit}` (zero post-hoc tuning; first-run results reported verbatim)",
+        (
+            f"- **Git commit:** `{commit}` (development ablation log; `L=19` and novelty "
+            "threshold were selected after probing this corpus)"
+        ),
         f"- **Model & Hardware:** `{MODEL_ID}` (`bfloat16`, greedy) on NVIDIA RTX 4090",
         "",
         "## 1. Suite A — `128K` Head-to-Head Baselines & Ablations (`L = 131,072` Tokens)",

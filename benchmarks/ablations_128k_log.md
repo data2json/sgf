@@ -1,7 +1,7 @@
 # 128K Baselines, Gist Ablation, Paraphrased Queries & Real-Text Perplexity Log
 
 - **Timestamp:** 2026-12-15 03:38:30 UTC
-- **Git commit:** `9e33a8e` (zero post-hoc tuning; first-run results reported verbatim)
+- **Git commit:** `9e33a8e` (development ablation log; `L=19` and novelty threshold were selected after probing this corpus)
 - **Model & Hardware:** `Qwen/Qwen3.5-0.8B` (`bfloat16`, greedy) on NVIDIA RTX 4090
 
 ## 1. Suite A — `128K` Head-to-Head Baselines & Ablations (`L = 131,072` Tokens)
