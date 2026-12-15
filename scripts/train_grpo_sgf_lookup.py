@@ -247,12 +247,14 @@ def _eval_policy(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--steps", type=int, default=60)
+    parser.add_argument("--steps", type=int, default=25)
+    parser.add_argument("--num-generations", type=int, default=16)
+    parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--lr", type=float, default=5e-5)
-    parser.add_argument("--out", type=str, default="grpo_lookup_pilot.json")
+    parser.add_argument("--out", type=str, default="grpo_lookup_pilot_g16.json")
     args = parser.parse_args()
 
-    train_items, train_map = _build_tasks(seed=42, n_tasks=80)
+    train_items, train_map = _build_tasks(seed=42, n_tasks=160)
     eval_items, eval_map = _build_tasks(seed=999, n_tasks=24)
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
@@ -264,7 +266,7 @@ def main() -> None:
         max_new_tokens_per_turn=32,
         temperature=0.8,
         top_p=0.95,
-        max_concurrent_envs=8,
+        max_concurrent_envs=args.num_generations,
         system_prompt=SYSTEM_PROMPT,
         turn_format="chatml",
         disable_thinking=True,
@@ -272,14 +274,14 @@ def main() -> None:
     rollout_wrapper = SGFGRPORolloutWrapper(env_step_fn=_make_env_fn(train_map), config=rollout_cfg)
 
     grpo_args = GRPOConfig(
-        output_dir="/tmp/sgf_grpo_lookup_pilot",
+        output_dir="/tmp/sgf_grpo_lookup_pilot_g16",
         max_steps=args.steps,
-        per_device_train_batch_size=4,
-        num_generations=4,
-        gradient_accumulation_steps=1,
+        per_device_train_batch_size=args.num_generations,
+        num_generations=args.num_generations,
+        gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         bf16=True,
-        logging_steps=5,
+        logging_steps=2,
         save_strategy="no",
         report_to=[],
         max_completion_length=256,
