@@ -19,6 +19,7 @@ Writes:
 
 from __future__ import annotations
 
+import argparse
 import gc
 import json
 import random
@@ -902,11 +903,13 @@ def _run_stock_yarn(
 
 @torch.no_grad()
 def _run_sgf_and_window(
+    model_id: str,
     tokenizer: Any,
     seed_data: list[tuple[int, list[int], list[ProbeSpec], list[ProbeSpec]]],
     device: torch.device,
+    only_512k: bool = False,
 ) -> tuple[list[TrialResult], dict[str, dict[str, dict[str, float]]]]:
-    model: Any = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=torch.bfloat16)
+    model: Any = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16)
     model = model.to(device).eval()
 
     trials: list[TrialResult] = []
@@ -977,40 +980,42 @@ def _run_sgf_and_window(
                 )
             del snap512
 
-            t1 = time.perf_counter()
-            runner.feed_chunks(
-                text_second, chunk_size=CHUNK_SIZE, ingest_to_store=True, track_word_freq=False
-            )
-            torch.cuda.synchronize(device)
-            dt_1m = dt_512 + (time.perf_counter() - t1)
-            tps_1m.append(runner.cache.total_tokens / dt_1m)
-            st["1M"]["kv_mb"] = runner.cache.resident_bytes() / (1024**2)
-            st["1M"]["peak_mb"] = max(
-                st["1M"]["peak_mb"], torch.cuda.max_memory_allocated(device) / (1024**2)
-            )
-            print(
-                f"  [Seed {seed}][1M  ] {mode_name} {dt_1m:.1f}s "
-                f"({runner.cache.total_tokens / dt_1m:,.0f} tok/s), "
-                f"records={len(runner.store.meta)}, KV={st['1M']['kv_mb']:.2f}MB"
-            )
-
-            snap1m = _snapshot_sgf(runner)
-            trials.extend(
-                _eval_sgf_probes(runner, tokenizer, snap1m, p1m, seed, mode_name, device, False)
-            )
-            if also_rag:
-                trials.extend(
-                    _eval_sgf_probes(
-                        runner, tokenizer, snap1m, p1m, seed, "plain_dense_rag", device, True
-                    )
+            if not only_512k:
+                t1 = time.perf_counter()
+                runner.feed_chunks(
+                    text_second, chunk_size=CHUNK_SIZE, ingest_to_store=True, track_word_freq=False
                 )
+                torch.cuda.synchronize(device)
+                dt_1m = dt_512 + (time.perf_counter() - t1)
+                tps_1m.append(runner.cache.total_tokens / dt_1m)
+                st["1M"]["kv_mb"] = runner.cache.resident_bytes() / (1024**2)
+                st["1M"]["peak_mb"] = max(
+                    st["1M"]["peak_mb"], torch.cuda.max_memory_allocated(device) / (1024**2)
+                )
+                print(
+                    f"  [Seed {seed}][1M  ] {mode_name} {dt_1m:.1f}s "
+                    f"({runner.cache.total_tokens / dt_1m:,.0f} tok/s), "
+                    f"records={len(runner.store.meta)}, KV={st['1M']['kv_mb']:.2f}MB"
+                )
+
+                snap1m = _snapshot_sgf(runner)
+                trials.extend(
+                    _eval_sgf_probes(runner, tokenizer, snap1m, p1m, seed, mode_name, device, False)
+                )
+                if also_rag:
+                    trials.extend(
+                        _eval_sgf_probes(
+                            runner, tokenizer, snap1m, p1m, seed, "plain_dense_rag", device, True
+                        )
+                    )
+                del snap1m
             runner.close()
-            del runner, snap1m
+            del runner
             gc.collect()
             torch.cuda.empty_cache()
 
-        st["512K"]["tok_s"] = sum(tps_512) / len(tps_512)
-        st["1M"]["tok_s"] = sum(tps_1m) / len(tps_1m)
+        st["512K"]["tok_s"] = sum(tps_512) / max(1, len(tps_512))
+        st["1M"]["tok_s"] = sum(tps_1m) / max(1, len(tps_1m)) if tps_1m else 0.0
         all_stats[mode_name] = st
         if also_rag:
             all_stats["plain_dense_rag"] = st
@@ -1023,6 +1028,11 @@ def _run_sgf_and_window(
 
 def _write_reports(
     commit: str,
+    model_id: str,
+    seeds: tuple[int, ...],
+    checkpoints: tuple[str, ...],
+    modes: tuple[str, ...],
+    out_prefix: str,
     trials: list[TrialResult],
     stats_by_mode: dict[str, dict[str, dict[str, float]]],
 ) -> None:
@@ -1030,9 +1040,8 @@ def _write_reports(
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    modes = ("stock_yarn_rope", "plain_dense_rag", "window_equal_832_orbital", "sgf_full")
     summary_rows: list[dict[str, Any]] = []
-    for ckpt in ("512K", "1M"):
+    for ckpt in checkpoints:
         for m in modes:
             sub = [t for t in trials if t.checkpoint == ckpt and t.mode == m]
             para = [t for t in sub if t.group == "paraphrased"]
@@ -1058,13 +1067,14 @@ def _write_reports(
                 }
             )
 
-    (out_dir / "unseen_512k_1m.json").write_text(
+    (out_dir / f"{out_prefix}.json").write_text(
         json.dumps(
             {
                 "timestamp": ts,
                 "commit": commit,
-                "model": MODEL_ID,
-                "seeds": list(SEEDS),
+                "model": model_id,
+                "seeds": list(seeds),
+                "checkpoints": list(checkpoints),
                 "summaries": summary_rows,
                 "trials": [asdict(t) for t in trials],
             },
@@ -1073,29 +1083,32 @@ def _write_reports(
         encoding="utf-8",
     )
 
+    n_per_ckpt = len(seeds) * 8
+    n_para = len(seeds) * 6
+    n_exact = len(seeds) * 2
+    ckpt_label = " → ".join(checkpoints)
     lines = [
-        "# Frozen 2-Seed Unseen `512K` → `1M` Four-Mode Head-to-Head Evaluation",
+        f"# Frozen {len(seeds)}-Seed Unseen `{ckpt_label}` Head-to-Head (`{model_id}`)",
         "",
         f"- **Timestamp:** {ts}",
         (
-            f"- **Git commit:** `{commit}` (written and run once with `src/sgf/` frozen at "
+            f"- **Git commit:** `{commit}` (run with `src/sgf/` frozen at "
             "`9e33a8e`; first-run results reported verbatim)"
         ),
-        f"- **Model & Hardware:** `{MODEL_ID}` (`bfloat16`, greedy) on NVIDIA RTX 4090 (`24 GB`)",
+        f"- **Model & Hardware:** `{model_id}` (`bfloat16`, greedy) on NVIDIA RTX 4090 (`24 GB`)",
         (
-            f"- **Protocol:** `2` seeds (`{list(SEEDS)}`) × `8` newly authored unseen templates "
-            "(`6` paraphrased zero-lexical-overlap + `2` exact update/4-hop) at BOTH **`512K`** "
-            "(`524,288` tok, `2.0×` native) and **`1M`** (`1,048,576` tok, `4.0×` native) = "
-            "**`16` trials/mode per checkpoint (`128` total evaluations)** on a disjoint "
-            "infrastructure/science numbered log corpus"
+            f"- **Protocol:** `{len(seeds)}` seeds (`{list(seeds)}`) × `8` unseen templates "
+            f"(`6` paraphrased zero-lexical-overlap + `2` exact update/4-hop) at "
+            f"**`{ckpt_label}`** = **`{n_per_ckpt}` trials/mode per checkpoint "
+            f"(`{len(trials)}` total evaluations)**"
         ),
         "",
-        "## 1. Aggregate Summary (`512K` & `1M`)",
+        f"## 1. Aggregate Summary (`{ckpt_label}`)",
         "",
         (
-            "| Checkpoint | Mode | Paraphrased (`12`) | Exact (`4`) | Total Match (`16`) | "
-            "Recall Hits (`16`) | KV Cache (MB) | Peak VRAM (MB) | Ingest `tok/s` | "
-            "Mean Query (ms) |"
+            f"| Checkpoint | Mode | Paraphrased (`{n_para}`) | Exact (`{n_exact}`) | "
+            f"Total Match (`{n_per_ckpt}`) | Recall Hits (`{n_per_ckpt}`) | "
+            "KV Cache (MB) | Peak VRAM (MB) | Ingest `tok/s` | Mean Query (ms) |"
         ),
         "| :---: | :--- | :---: | :---: | :---: | :---: | ---: | ---: | ---: | ---: |",
     ]
@@ -1114,7 +1127,7 @@ def _write_reports(
     lines.extend(
         [
             "",
-            "## 2. All 128 Trials",
+            f"## 2. All {len(trials)} Trials",
             "",
             (
                 "| Seed | Ckpt | Mode | Probe | Recalled Tok | Recall Hit | Expected | "
@@ -1132,25 +1145,60 @@ def _write_reports(
             f"`{hit_s}` | `{', '.join(t.expected)}` | `{out_clean}` | {res_s} |"
         )
 
-    (out_dir / "unseen_512k_1m_log.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print("\nWrote benchmarks/unseen_512k_1m_log.md and benchmarks/unseen_512k_1m.json")
+    (out_dir / f"{out_prefix}_log.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"\nWrote benchmarks/{out_prefix}_log.md and benchmarks/{out_prefix}.json")
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", type=str, default=MODEL_ID)
+    parser.add_argument("--seeds", type=str, default="1001,2002")
+    parser.add_argument("--only-512k", action="store_true")
+    parser.add_argument("--skip-yarn", action="store_true")
+    parser.add_argument("--out-prefix", type=str, default="unseen_512k_1m")
+    args = parser.parse_args()
+
+    model_id: str = args.model
+    seeds = tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
+    only_512k: bool = args.only_512k
+    skip_yarn: bool = args.skip_yarn
+
     device = torch.device("cuda")
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
     seed_data: list[tuple[int, list[int], list[ProbeSpec], list[ProbeSpec]]] = []
-    for seed in SEEDS:
+    for seed in seeds:
         p512, p1m = _build_seed_probes(seed)
         doc_ids = _build_1m_doc_ids(tokenizer, p512, p1m, seed)
         seed_data.append((seed, doc_ids, p512, p1m))
         print(f"Prepared Seed {seed}: {len(doc_ids):,} tokens (8 probes @ 512K, 8 probes @ 1M)")
 
-    yarn_trials, yarn_stats = _run_stock_yarn(tokenizer, seed_data, device)
-    sgf_trials, sgf_stats = _run_sgf_and_window(tokenizer, seed_data, device)
+    all_trials: list[TrialResult] = []
+    all_stats: dict[str, dict[str, dict[str, float]]] = {}
+    modes: list[str] = []
+    if not skip_yarn:
+        yarn_trials, yarn_stats = _run_stock_yarn(tokenizer, seed_data, device)
+        all_trials.extend(yarn_trials)
+        all_stats["stock_yarn_rope"] = yarn_stats
+        modes.append("stock_yarn_rope")
 
-    all_stats = {"stock_yarn_rope": yarn_stats, **sgf_stats}
-    _write_reports(_git_head(), yarn_trials + sgf_trials, all_stats)
+    sgf_trials, sgf_stats = _run_sgf_and_window(
+        model_id, tokenizer, seed_data, device, only_512k=only_512k
+    )
+    all_trials.extend(sgf_trials)
+    all_stats.update(sgf_stats)
+    modes.extend(["plain_dense_rag", "window_equal_832_orbital", "sgf_full"])
+
+    checkpoints = ("512K",) if only_512k else ("512K", "1M")
+    _write_reports(
+        _git_head(),
+        model_id,
+        seeds,
+        checkpoints,
+        tuple(modes),
+        args.out_prefix,
+        all_trials,
+        all_stats,
+    )
 
 
 if __name__ == "__main__":
