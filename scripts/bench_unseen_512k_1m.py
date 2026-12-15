@@ -1091,10 +1091,7 @@ def _write_reports(
         f"# Frozen {len(seeds)}-Seed Unseen `{ckpt_label}` Head-to-Head (`{model_id}`)",
         "",
         f"- **Timestamp:** {ts}",
-        (
-            f"- **Git commit:** `{commit}` (run with `src/sgf/` frozen at "
-            "`9e33a8e`; first-run results reported verbatim)"
-        ),
+        f"- **Git commit:** `{commit}` (first-run results reported verbatim)",
         f"- **Model & Hardware:** `{model_id}` (`bfloat16`, greedy) on NVIDIA RTX 4090 (`24 GB`)",
         (
             f"- **Protocol:** `{len(seeds)}` seeds (`{list(seeds)}`) × `8` unseen templates "
