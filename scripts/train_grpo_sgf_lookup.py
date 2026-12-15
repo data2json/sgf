@@ -75,10 +75,33 @@ _STATIONS = (
 )
 
 
+_ATTRS = (
+    "security code",
+    "access pin",
+    "vault key",
+    "dispatch token",
+    "beacon cipher",
+    "telemetry passkey",
+)
+_MISSING_TEMPLATES = (
+    "Find the {attr} for {ent}. If missing, call <lookup>NAME</lookup> then <answer>CODE</answer>.",
+    "What is the {attr} of {ent}? Look it up if absent, then reply <answer>CODE</answer>.",
+    "Get the {attr} for {ent}. Use <lookup>NAME</lookup> if unknown, else <answer>CODE</answer>.",
+    "Report the current {attr} for {ent}. Call <lookup>NAME</lookup> first if unknown.",
+)
+_DIRECT_TEMPLATES = (
+    "Record: {ent} has {attr} {code}. What is the {attr} for {ent}? Reply <answer>CODE</answer>.",
+    "The {attr} of {ent} is {code}. Provide the {attr} for {ent} using <answer>CODE</answer>.",
+    "Log entry: {ent} {attr} = {code}. Return the {attr} of {ent} with <answer>CODE</answer>.",
+    "Confirmed {attr} for {ent}: {code}. Reply directly with <answer>CODE</answer>.",
+)
+
+
 @dataclass
 class TaskItem:
     prompt: str
     entity: str
+    attr: str
     code: str
     needs_lookup: bool
 
@@ -88,25 +111,24 @@ def _build_tasks(seed: int, n_tasks: int) -> tuple[list[TaskItem], dict[str, Tas
     items: list[TaskItem] = []
     by_prompt: dict[str, TaskItem] = {}
     for i in range(n_tasks):
-        st = f"{_STATIONS[i % len(_STATIONS)]}-{10 + i}"
-        code = f"{rng.randint(10000, 99999)}"
+        st = f"{rng.choice(_STATIONS)}-{rng.randint(100, 999)}"
+        attr = rng.choice(_ATTRS)
+        if rng.random() < 0.5:
+            code = f"{rng.randint(10000, 99999)}"
+        else:
+            letters = "".join(rng.choices("ABCDEFGHJKLMNPQRSTUVWXYZ", k=2))
+            code = f"{letters}-{rng.randint(1000, 9999)}"
         needs_lookup = (i % 2) == 0
         if needs_lookup:
-            prompt = (
-                f"Find the security code for station {st}. "
-                "If you do not have it in the prompt, call <lookup>STATION</lookup> first. "
-                "Once you know the code, reply with <answer>CODE</answer>."
-            )
+            tmpl = rng.choice(_MISSING_TEMPLATES)
+            prompt = tmpl.format(attr=attr, ent=st)
         else:
-            prompt = (
-                f"Station {st} has security code {code}. "
-                f"What is the security code for station {st}? "
-                "Only call <lookup>STATION</lookup> if the code is missing; "
-                "otherwise answer directly with <answer>CODE</answer>."
-            )
-        item = TaskItem(prompt=prompt, entity=st, code=code, needs_lookup=needs_lookup)
+            tmpl = rng.choice(_DIRECT_TEMPLATES)
+            prompt = tmpl.format(attr=attr, ent=st, code=code)
+        item = TaskItem(prompt=prompt, entity=st, attr=attr, code=code, needs_lookup=needs_lookup)
         items.append(item)
         by_prompt[prompt] = item
+    rng.shuffle(items)
     return items, by_prompt
 
 
@@ -134,14 +156,17 @@ def _make_env_fn(task_map: dict[str, TaskItem]) -> Any:
                     0.25 if (not item.needs_lookup and not looked_up.get(ep_key, False)) else 0.0
                 )
                 return EnvStepResult(observation="Correct.", done=True, reward=1.0 + bonus)
-            return EnvStepResult(observation="Incorrect code.", done=True, reward=0.0)
+            # Penalize hallucinated/wrong guesses so Turn-0 guessing never beats looking up
+            return EnvStepResult(observation="Incorrect code.", done=True, reward=-0.5)
 
         if lk_m is not None:
             query = lk_m.group(1).strip()
             if not item.needs_lookup:
                 looked_up[ep_key] = True
                 return EnvStepResult(
-                    observation=f"Record (already in prompt): {item.entity} code is {item.code}.",
+                    observation=(
+                        f"Record (already in prompt): {item.entity} {item.attr} is {item.code}."
+                    ),
                     done=False,
                     reward=-0.2,  # Penalize unnecessary lookup!
                 )
@@ -149,9 +174,7 @@ def _make_env_fn(task_map: dict[str, TaskItem]) -> Any:
                 first_time = not looked_up.get(ep_key, False)
                 looked_up[ep_key] = True
                 return EnvStepResult(
-                    observation=(
-                        f"DB Record: security code for station {item.entity} is {item.code}."
-                    ),
+                    observation=f"DB Record: {item.attr} for {item.entity} is {item.code}.",
                     done=False,
                     reward=0.25 if first_time else -0.15,
                 )
