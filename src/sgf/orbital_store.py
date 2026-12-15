@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 from sgf.config import SGFHeuristicsConfig
@@ -320,6 +321,13 @@ class OrbitalStore:
         self._word_freq: Counter[str] = Counter()
         self._next_id: int = 1
 
+        # Compact dense vector index in RAM (float16 rows, lazy-stacked float32 search matrix)
+        self._emb_record_ids: list[int] = []
+        self._emb_pos_by_id: dict[int, int] = {}
+        self._emb_rows: list[Tensor] = []
+        self._emb_matrix: Tensor | None = None
+        self._recent_vecs: list[Tensor] = []
+
     def _init_schema(self) -> None:
         self._conn.execute(
             """
@@ -489,6 +497,51 @@ class OrbitalStore:
         self._lru_bytes += rec.approx_payload_bytes()
         return rec
 
+    def add_embedding(self, record_id: int, vec: Tensor) -> None:
+        """Attach or replace an L2-normalized `[H]` embedding vector for `record_id`."""
+        v = F.normalize(vec.detach().to(device="cpu", dtype=torch.float32).flatten(), dim=-1)
+        v16 = v.to(dtype=torch.float16)
+        if record_id in self._emb_pos_by_id:
+            self._emb_rows[self._emb_pos_by_id[record_id]] = v16
+        else:
+            self._emb_pos_by_id[record_id] = len(self._emb_record_ids)
+            self._emb_record_ids.append(record_id)
+            self._emb_rows.append(v16)
+        self._emb_matrix = None
+
+    def search_dense(
+        self,
+        query_embedding: Tensor,
+        live_window_floor: int,
+        top_k: int = 16,
+    ) -> list[tuple[int, float]]:
+        """Return up to `top_k` `(record_id, cosine_sim)` pairs outside the live window."""
+        if not self._emb_rows or top_k <= 0:
+            return []
+        if self._emb_matrix is None:
+            self._emb_matrix = torch.stack(self._emb_rows, dim=0).to(dtype=torch.float32)
+        q = F.normalize(
+            query_embedding.detach().to(device="cpu", dtype=torch.float32).flatten(), dim=-1
+        )
+        if q.shape[0] != self._emb_matrix.shape[1]:
+            return []
+        sims = torch.mv(self._emb_matrix, q)  # [N]
+        # Mask out non-synthetic records still inside the live window
+        mask = torch.ones((len(self._emb_record_ids),), dtype=torch.bool)
+        for i, rid in enumerate(self._emb_record_ids):
+            m = self.meta.get(rid)
+            if m is None or (not m.is_synthetic and m.true_token_pos >= live_window_floor):
+                mask[i] = False
+        sims = sims.masked_fill(~mask, -2.0)
+        k = min(top_k, int(mask.sum().item()))
+        if k <= 0:
+            return []
+        vals, idxs = torch.topk(sims, k=k, largest=True, sorted=True)
+        return [
+            (self._emb_record_ids[int(idx.item())], float(val.item()))
+            for val, idx in zip(vals, idxs, strict=True)
+        ]
+
     def ingest_text(
         self,
         text: str,
@@ -500,8 +553,9 @@ class OrbitalStore:
         track_word_freq: bool = False,
         uniform_surprisal: float | None = None,
         pretokenized_ids: list[int] | None = None,
+        hidden_states: Tensor | None = None,
     ) -> list[OrbitalRecord]:
-        """Segment `text`, apply surprisal gate, and admit passing statements."""
+        """Segment `text`, apply novelty/surprisal gate, and admit passing statements."""
         if track_word_freq:
             counts = Counter(_TOKEN_RE.findall(text.lower()))
             for w in [k for k in counts if len(k) < 2 or k in _STOPWORDS]:
@@ -528,7 +582,18 @@ class OrbitalStore:
         all_ids: list[int] | None = pretokenized_ids
         prev_ids: list[int] | None = None
         ctx_window = self.heuristics.preceding_context_tokens
+        hs_cpu: Tensor | None = None
+        n_hs = 0
+        if hidden_states is not None and self.heuristics.enable_dense_retrieval:
+            hs_raw = hidden_states.detach().to(device="cpu", dtype=torch.float32)
+            # Center multi-sentence chunk hidden states to remove DeltaNet/RoPE DC offset
+            hs_cpu = hs_raw - hs_raw.mean(dim=0, keepdim=True) if hs_raw.shape[0] > 64 else hs_raw
+            n_hs = int(hs_cpu.shape[0])
+
         excerpt = text[:200]
+        nov_thresh = self.heuristics.dense_novelty_cos_threshold
+        nov_min_matches = self.heuristics.dense_novelty_min_matches
+        nov_window = self.heuristics.dense_novelty_window
 
         for span_text, tok_start, tok_end, _ in spans:
             if uniform_surprisal is not None:
@@ -544,7 +609,31 @@ class OrbitalStore:
                 max_nll = max(seg)
                 mean_nll = sum(seg) / len(seg)
 
-            if not should_admit_statement(max_nll, mean_nll, span_text, self.heuristics):
+            span_vec: Tensor | None = None
+            admit_by_novelty: bool | None = None
+            if hs_cpu is not None and n_hs > 0:
+                h_s = min(tok_start, max(0, n_hs - 1))
+                h_e = min(tok_end, n_hs)
+                if h_e > h_s:
+                    span_vec = F.normalize(hs_cpu[h_s:h_e].mean(dim=0), dim=-1)
+                    if len(self._recent_vecs) >= nov_min_matches:
+                        sims_recent = [
+                            float(torch.dot(span_vec, rv).item()) for rv in self._recent_vecs
+                        ]
+                        n_sim = sum(1 for sc in sims_recent if sc >= nov_thresh)
+                        if n_sim >= nov_min_matches:
+                            admit_by_novelty = False
+                        elif max(sims_recent) < nov_thresh:
+                            admit_by_novelty = True
+                    self._recent_vecs.append(span_vec)
+                    if len(self._recent_vecs) > nov_window:
+                        self._recent_vecs.pop(0)
+
+            if admit_by_novelty is False:
+                continue
+            if admit_by_novelty is None and not should_admit_statement(
+                max_nll, mean_nll, span_text, self.heuristics
+            ):
                 continue
 
             if all_ids is None:
@@ -581,6 +670,8 @@ class OrbitalStore:
             )
             self._next_id += 1
             self._insert_record(rec, commit=False)
+            if span_vec is not None:
+                self.add_embedding(rec.record_id, span_vec)
             admitted.append(rec)
 
         if admitted:

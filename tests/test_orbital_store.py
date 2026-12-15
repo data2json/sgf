@@ -368,3 +368,61 @@ def test_eof_summary_recallable_at_eof_and_lowercase_var_closure() -> None:
         assert any("reg_a1 = 402537." in t for t in texts)
     finally:
         store.close()
+
+
+def test_dense_novelty_gate_and_paraphrased_stage1_retrieval() -> None:
+    """Cosine novelty drops repetitive high-NLL filler and dense Stage-1 retrieves paraphrases."""
+    tok = _WhitespaceTokenizer()
+    cfg = SGFHeuristicsConfig(enable_dense_retrieval=True, dense_novelty_cos_threshold=0.90)
+    store = OrbitalStore(heuristics=cfg)
+    recall = OrbitalRecall(heuristics=cfg)
+    try:
+        # Orthogonal basis vectors for filler vs. needle
+        e_filler = torch.zeros(16, dtype=torch.float32)
+        e_filler[0] = 1.0
+        e_needle = torch.zeros(16, dtype=torch.float32)
+        e_needle[1] = 1.0
+
+        # Feed 5 repetitive high-surprisal filler lines (like `Archive entry #1000..#1004`)
+        admitted_filler = 0
+        for i in range(5):
+            line = f"Archive entry #{1000 + i} recorded steady barometric drift."
+            n_tok = len(tok.encode(line))
+            hs = e_filler.unsqueeze(0).expand(n_tok, -1).clone()
+            recs = store.ingest_text(
+                line,
+                torch.full((n_tok,), 9.0),
+                true_pos_start=i * 100,
+                turn_id=1,
+                tokenizer=tok,
+                hidden_states=hs,
+            )
+            admitted_filler += len(recs)
+        # First 2 warm up the recent window; lines 3..5 must be rejected despite NLL=9.0
+        assert admitted_filler == 2
+
+        # Now feed a semantically novel prose needle with LOW raw NLL (1.0 < threshold)
+        needle = "The harbor master locked the emergency beacon inside vault 19."
+        n_tok = len(tok.encode(needle))
+        hs_n = e_needle.unsqueeze(0).expand(n_tok, -1).clone()
+        admitted_n = store.ingest_text(
+            needle,
+            torch.full((n_tok,), 1.0),
+            true_pos_start=1000,
+            turn_id=1,
+            tokenizer=tok,
+            hidden_states=hs_n,
+        )
+        assert len(admitted_n) == 1
+
+        # Query with ZERO lexical overlap using dense query embedding near e_needle
+        cands = recall.select_stage1(
+            query_text="Where was the maritime distress light stored?",
+            store=store,
+            live_window_floor=5000,
+            query_embedding=e_needle,
+        )
+        assert cands
+        assert cands[0][0].statement_text == needle
+    finally:
+        store.close()

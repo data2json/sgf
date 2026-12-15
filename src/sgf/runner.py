@@ -100,12 +100,95 @@ class SGFRunner:
         self._recent_context_text: str = ""
         self._turn_id: int = 0
 
+        # Lightweight single-layer hidden-state hook for zero-extra-model dense retrieval
+        self._dense_hook_handle: Any = None
+        self._capture_hidden: bool = False
+        self._captured_hidden: Tensor | None = None
+        if self.config.enable_orbital and self.config.heuristics.enable_dense_retrieval:
+            self._attach_dense_hook()
+
         if self.anchor_ids:
             self._feed_token_ids(
                 torch.tensor(self.anchor_ids, dtype=torch.long, device=self.device)
             )
 
+    def _attach_dense_hook(self) -> None:
+        """Attach a forward hook to a single late-mid decoder layer for dense embeddings."""
+        base_model = getattr(self.model, "model", self.model)
+        layers_mod = getattr(base_model, "layers", None)
+        if layers_mod is None or len(layers_mod) == 0:
+            return
+        num_layers = len(layers_mod)
+        layer_idx = min(
+            num_layers - 1,
+            max(0, int(self.config.heuristics.dense_layer_fraction * num_layers)),
+        )
+
+        def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+            if not self._capture_hidden:
+                return
+            h = out[0] if isinstance(out, tuple) else out
+            if isinstance(h, Tensor):
+                self._captured_hidden = h.detach()
+
+        self._dense_hook_handle = layers_mod[layer_idx].register_forward_hook(_hook)
+
+    def encode_texts_embeddings(self, texts: list[str]) -> list[Tensor]:
+        """Batch-encode short texts at pos=0 (`use_cache=False`) into L2-normalized `[H]` vecs."""
+        if (
+            not texts
+            or self._dense_hook_handle is None
+            or not self.config.heuristics.enable_dense_retrieval
+        ):
+            return []
+        encoded: list[list[int]] = [
+            self.tokenizer.encode(t, add_special_tokens=False) for t in texts
+        ]
+        non_empty = [i for i, ids in enumerate(encoded) if ids]
+        if not non_empty:
+            return []
+        pad_id = getattr(self.tokenizer, "pad_token_id", None)
+        if pad_id is None:
+            pad_id = getattr(self.tokenizer, "eos_token_id", 0) or 0
+        max_len = max(len(encoded[i]) for i in non_empty)
+        bsz = len(non_empty)
+        inp = torch.full((bsz, max_len), int(pad_id), dtype=torch.long, device=self.device)
+        attn_mask = torch.zeros((bsz, max_len), dtype=torch.long, device=self.device)
+        for row, i in enumerate(non_empty):
+            seq = encoded[i]
+            inp[row, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=self.device)
+            attn_mask[row, : len(seq)] = 1
+
+        self._captured_hidden = None
+        self._capture_hidden = True
+        try:
+            with torch.inference_mode():
+                _ = self.model(input_ids=inp, attention_mask=attn_mask, use_cache=False)
+            h = self._captured_hidden
+        finally:
+            self._capture_hidden = False
+            self._captured_hidden = None
+        if h is None or h.ndim != 3:
+            return []
+        mask_f = attn_mask.unsqueeze(-1).to(dtype=torch.float32)  # [B, T, 1]
+        pooled = (h.float() * mask_f).sum(dim=1) / mask_f.sum(dim=1).clamp(min=1.0)
+        normed = F.normalize(pooled, dim=-1).cpu()
+        out_vecs: list[Tensor] = [torch.zeros((normed.shape[-1],), dtype=torch.float32)] * len(
+            texts
+        )
+        for row, i in enumerate(non_empty):
+            out_vecs[i] = normed[row]
+        return out_vecs
+
+    def encode_query_embedding(self, query_text: str) -> Tensor | None:
+        """Compute L2-normalized mean-pooled hidden-state query embedding (no cache mutation)."""
+        vecs = self.encode_texts_embeddings([query_text])
+        return vecs[0] if vecs else None
+
     def close(self) -> None:
+        if self._dense_hook_handle is not None:
+            self._dense_hook_handle.remove()
+            self._dense_hook_handle = None
         self.cache.detach()
         self.store.close()
 
@@ -167,12 +250,26 @@ class SGFRunner:
             chunk_tensor = torch.tensor(chunk_ids_list, dtype=torch.long, device=self.device)
             true_pos_start = self.cache.total_tokens
 
-            _, chunk_surp = self._feed_token_ids(chunk_tensor)
+            want_hs = (
+                ingest_to_store
+                and self.config.enable_orbital
+                and self._dense_hook_handle is not None
+                and self.config.heuristics.enable_dense_retrieval
+            )
+            self._captured_hidden = None
+            self._capture_hidden = want_hs
+            try:
+                _, chunk_surp = self._feed_token_ids(chunk_tensor)
+                raw_hs = self._captured_hidden if want_hs else None
+                chunk_hs = raw_hs[0] if (raw_hs is not None and raw_hs.ndim == 3) else raw_hs
+            finally:
+                self._capture_hidden = False
+                self._captured_hidden = None
             all_surprisals.append(chunk_surp)
 
             if ingest_to_store and self.config.enable_orbital:
                 chunk_text = self.tokenizer.decode(chunk_ids_list, skip_special_tokens=True)
-                self.store.ingest_text(
+                admitted_recs = self.store.ingest_text(
                     text=chunk_text,
                     token_surprisals=chunk_surp,
                     true_pos_start=true_pos_start,
@@ -180,7 +277,14 @@ class SGFRunner:
                     tokenizer=self.tokenizer,
                     preceding_context_text=self._recent_context_text,
                     track_word_freq=track_word_freq,
+                    hidden_states=chunk_hs,
                 )
+                if admitted_recs and want_hs:
+                    clean_vecs = self.encode_texts_embeddings(
+                        [r.statement_text for r in admitted_recs]
+                    )
+                    for rec, vec in zip(admitted_recs, clean_vecs, strict=True):
+                        self.store.add_embedding(rec.record_id, vec)
                 self._recent_context_text = (self._recent_context_text + " " + chunk_text)[-1024:]
 
             cursor = end
@@ -286,11 +390,13 @@ class SGFRunner:
         if self.config.enable_orbital and query_text:
             first_layer = next(iter(self.cache.field_layers.values()))
             live_window_floor = max(0, self.cache.total_tokens - first_layer.window_len)
+            q_emb = self.encode_query_embedding(query_text)
             candidates = filter_superseded_candidates(
                 self.recall.select_stage1(
                     query_text=query_text,
                     store=self.store,
                     live_window_floor=live_window_floor,
+                    query_embedding=q_emb,
                 )
             )
             rehydrated_kv, recalled_records = self.recall.rehydrate_and_rerank(

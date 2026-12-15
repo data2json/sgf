@@ -48,6 +48,15 @@ class SGFHeuristicsConfig(BaseModel):
     stage2_idf_weight: float = Field(default=0.35, ge=0.0)
     stage2_recency_weight: float = Field(default=0.10, ge=0.0)
 
+    # --- 4.4 Dense hidden-state retrieval & semantic novelty gating ---
+    enable_dense_retrieval: bool = Field(default=True)
+    dense_layer_fraction: float = Field(default=0.80, gt=0.0, le=1.0)
+    dense_novelty_cos_threshold: float = Field(default=0.45, ge=-1.0, le=1.0)
+    dense_novelty_min_matches: int = Field(default=2, ge=1)
+    dense_novelty_window: int = Field(default=8, ge=2)
+    dense_stage1_weight: float = Field(default=1.0, ge=0.0)
+    lexical_stage1_weight: float = Field(default=0.35, ge=0.0)
+
 
 class SGFConfig(BaseModel):
     """Top-level configuration for Semantic Gravity Fields resident cache & orbital store.

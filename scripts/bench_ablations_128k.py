@@ -633,11 +633,13 @@ def run_suite_a(
             if use_orb:
                 first_layer = next(iter(runner_gist.cache.field_layers.values()))
                 live_floor = max(0, runner_gist.cache.total_tokens - first_layer.window_len)
+                q_emb = runner_gist.encode_query_embedding(p.question)
                 cands = filter_superseded_candidates(
                     runner_gist.recall.select_stage1(
                         query_text=p.question,
                         store=runner_gist.store,
                         live_window_floor=live_floor,
+                        query_embedding=q_emb,
                     )
                 )
                 rehydrated_kv, recalled_recs = runner_gist.recall.rehydrate_and_rerank(
@@ -718,11 +720,13 @@ def run_suite_a(
             if mode_name == "window_plus_orbital":
                 first_layer = next(iter(runner_ng.cache.field_layers.values()))
                 live_floor = max(0, runner_ng.cache.total_tokens - first_layer.window_len)
+                q_emb = runner_ng.encode_query_embedding(p.question)
                 cands = filter_superseded_candidates(
                     runner_ng.recall.select_stage1(
                         query_text=p.question,
                         store=runner_ng.store,
                         live_window_floor=live_floor,
+                        query_embedding=q_emb,
                     )
                 )
                 rehydrated_kv, recalled_recs = runner_ng.recall.rehydrate_and_rerank(
@@ -747,11 +751,13 @@ def run_suite_a(
                 runner_ng.cache.clear_recalled_pool()
                 first_layer = next(iter(runner_ng.cache.field_layers.values()))
                 live_floor = max(0, runner_ng.cache.total_tokens - first_layer.window_len)
+                q_emb = runner_ng.encode_query_embedding(p.question)
                 cands = filter_superseded_candidates(
                     runner_ng.recall.select_stage1(
                         query_text=p.question,
                         store=runner_ng.store,
                         live_window_floor=live_floor,
+                        query_embedding=q_emb,
                     )
                 )
                 pasted_lines: list[str] = []

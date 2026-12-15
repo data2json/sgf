@@ -72,18 +72,23 @@ class OrbitalRecall:
         live_window_floor: int,
         max_candidates: int | None = None,
         max_hops: int = 5,
+        query_embedding: Tensor | None = None,
     ) -> list[tuple[OrbitalRecord, float]]:
-        """Stage 1: IDF lexical scoring + bounded multi-hop entity/superseding closure.
+        """Stage 1: Hybrid dense hidden-state + lexical IDF scoring with multi-hop closure.
 
-        Returns list of `(OrbitalRecord, idf_score)` paged from RAM or SQLite.
+        Returns list of `(OrbitalRecord, stage1_score)` paged from RAM or SQLite.
         """
+        m_cap = max_candidates or self.heuristics.stage1_max_candidates
+        h_cfg = self.heuristics
+
         q_tokens = extract_content_tokens(query_text)
         has_cue = any(t in _REMINDER_CUES for t in q_tokens)
-        if not q_tokens and not has_cue:
+        use_dense = query_embedding is not None and h_cfg.enable_dense_retrieval
+        if not q_tokens and not has_cue and not use_dense:
             return []
 
         n_docs = max(len(store.meta), 1)
-        scores: dict[int, float] = {}
+        lex_scores: dict[int, float] = {}
 
         for tok in set(q_tokens):
             postings = store.token_index.get(tok)
@@ -94,7 +99,7 @@ class OrbitalRecall:
                 m = store.meta.get(rid)
                 if m is None or (not m.is_synthetic and m.true_token_pos >= live_window_floor):
                     continue
-                scores[rid] = scores.get(rid, 0.0) + idf
+                lex_scores[rid] = lex_scores.get(rid, 0.0) + idf
 
         _, q_entities = extract_entity_and_attr(query_text)
         for ent in q_entities:
@@ -106,13 +111,37 @@ class OrbitalRecall:
                 m = store.meta.get(rid)
                 if m is None or (not m.is_synthetic and m.true_token_pos >= live_window_floor):
                     continue
-                scores[rid] = scores.get(rid, 0.0) + ent_idf
+                lex_scores[rid] = lex_scores.get(rid, 0.0) + ent_idf
+
+        dense_hits: list[tuple[int, float]] = []
+        if use_dense and query_embedding is not None:
+            dense_hits = store.search_dense(
+                query_embedding=query_embedding,
+                live_window_floor=live_window_floor,
+                top_k=m_cap,
+            )
+
+        if dense_hits:
+            scores: dict[int, float] = {}
+            max_lex = max(lex_scores.values()) if lex_scores else 1.0
+            lex_norm = {rid: sc / max_lex for rid, sc in lex_scores.items()} if max_lex > 0 else {}
+            dw = h_cfg.dense_stage1_weight
+            lw = h_cfg.lexical_stage1_weight
+            for rid, cos_sim in dense_hits:
+                scores[rid] = dw * max(0.0, cos_sim) + lw * lex_norm.get(rid, 0.0)
+            for rid, l_sc in sorted(lex_norm.items(), key=lambda kv: kv[1], reverse=True)[:m_cap]:
+                if rid in scores:
+                    continue
+                m = store.meta.get(rid)
+                if m is not None and m.is_synthetic and l_sc >= 0.5:
+                    scores[rid] = dw * 0.8 + lw * l_sc
+                else:
+                    scores[rid] = lw * l_sc
+        else:
+            scores = lex_scores
 
         if not scores:
             return []
-
-        m_cap = max_candidates or self.heuristics.stage1_max_candidates
-        h_cfg = self.heuristics
 
         # Seed with top lexical/entity hits (pruning weak single-word noise below configured ratio)
         # and run bounded multi-hop expansion so large corpora never starve multi-hop chains.
