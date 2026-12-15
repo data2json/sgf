@@ -14,6 +14,7 @@ Run with the TRL environment:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import random
@@ -35,6 +36,14 @@ from sgf.trl_grpo import (
 )
 
 MODEL_ID = "Qwen/Qwen3.5-0.8B"
+SYSTEM_PROMPT = (
+    "You are an archival assistant. Follow these exact output tags:\n"
+    "- If the security code is NOT in the prompt, output ONLY: <lookup>STATION</lookup>\n"
+    "- Once you have the security code (either in the prompt or from DB Record), "
+    "output ONLY: <answer>CODE</answer>\n"
+    "Example 1 (missing): User asks for station Vega-1 -> <lookup>Vega-1</lookup>\n"
+    "Example 2 (given): User states Vega-1 code is 12345 -> <answer>12345</answer>"
+)
 _LOOKUP_RE = re.compile(r"<lookup>\s*([^<]+?)\s*</lookup>", re.IGNORECASE)
 _ANSWER_RE = re.compile(r"<answer>\s*([^<]+?)\s*</answer>", re.IGNORECASE)
 
@@ -170,9 +179,10 @@ def _eval_policy(
 ) -> dict[str, float]:
     cfg = SGFGRPORolloutConfig(
         max_turns=3,
-        max_new_tokens_per_turn=40,
+        max_new_tokens_per_turn=32,
         temperature=0.0,
         max_concurrent_envs=8,
+        system_prompt=SYSTEM_PROMPT,
         turn_format="chatml",
         disable_thinking=True,
     )
@@ -185,28 +195,42 @@ def _eval_policy(
     need_lk_t = [t for t, it in zip(turns, eval_items, strict=True) if it.needs_lookup]
     direct_t = [t for t, it in zip(turns, eval_items, strict=True) if not it.needs_lookup]
 
+    need_lk_acc = sum(1 for r in need_lk_r if r >= 0.9) / max(1, len(need_lk_r))
+    direct_acc = sum(1 for r in direct_r if r >= 0.9) / max(1, len(direct_r))
+    direct_no_lookup = sum(1 for r in direct_r if r >= 1.2) / max(1, len(direct_r))
+
     metrics = {
         "mean_reward": sum(rewards) / len(rewards),
         "needs_lookup_reward": sum(need_lk_r) / len(need_lk_r),
+        "needs_lookup_acc": need_lk_acc,
         "direct_reward": sum(direct_r) / len(direct_r),
+        "direct_acc": direct_acc,
+        "direct_no_lookup_rate": direct_no_lookup,
         "needs_lookup_turns": sum(need_lk_t) / len(need_lk_t),
         "direct_turns": sum(direct_t) / len(direct_t),
         "masked_token_frac": sum((len(m) - sum(m)) / max(1, len(m)) for m in out["env_mask"])
         / len(out["env_mask"]),
     }
     print(
-        f"[{label:6s}] mean_reward={metrics['mean_reward']:.3f} | "
-        f"needs_lookup: r={metrics['needs_lookup_reward']:.3f} "
+        f"[{label:6s}] reward={metrics['mean_reward']:.3f} | "
+        f"needs_lk: acc={need_lk_acc:.1%} r={metrics['needs_lookup_reward']:.3f} "
         f"turns={metrics['needs_lookup_turns']:.2f} | "
-        f"direct: r={metrics['direct_reward']:.3f} turns={metrics['direct_turns']:.2f} | "
-        f"env_masked_frac={metrics['masked_token_frac']:.2%}"
+        f"direct: acc={direct_acc:.1%} no_lk={direct_no_lookup:.1%} "
+        f"r={metrics['direct_reward']:.3f} turns={metrics['direct_turns']:.2f} | "
+        f"masked={metrics['masked_token_frac']:.1%}"
     )
     return metrics
 
 
 def main() -> None:
-    train_items, train_map = _build_tasks(seed=42, n_tasks=40)
-    eval_items, eval_map = _build_tasks(seed=999, n_tasks=16)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--steps", type=int, default=60)
+    parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--out", type=str, default="grpo_lookup_pilot.json")
+    args = parser.parse_args()
+
+    train_items, train_map = _build_tasks(seed=42, n_tasks=80)
+    eval_items, eval_map = _build_tasks(seed=999, n_tasks=24)
 
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
     if tokenizer.pad_token is None:
@@ -214,24 +238,25 @@ def main() -> None:
 
     rollout_cfg = SGFGRPORolloutConfig(
         max_turns=3,
-        max_new_tokens_per_turn=40,
+        max_new_tokens_per_turn=32,
         temperature=0.8,
         top_p=0.95,
         max_concurrent_envs=8,
+        system_prompt=SYSTEM_PROMPT,
         turn_format="chatml",
         disable_thinking=True,
     )
     rollout_wrapper = SGFGRPORolloutWrapper(env_step_fn=_make_env_fn(train_map), config=rollout_cfg)
 
     grpo_args = GRPOConfig(
-        output_dir="/tmp/sgf_grpo_lookup_run",
-        max_steps=20,
+        output_dir="/tmp/sgf_grpo_lookup_pilot",
+        max_steps=args.steps,
         per_device_train_batch_size=4,
         num_generations=4,
         gradient_accumulation_steps=1,
-        learning_rate=5e-5,
+        learning_rate=args.lr,
         bf16=True,
-        logging_steps=2,
+        logging_steps=5,
         save_strategy="no",
         report_to=[],
         max_completion_length=256,
@@ -255,21 +280,28 @@ def main() -> None:
         reward_funcs=[make_env_reward_func()],
     )
 
-    print("=== Pre-training Eval (16 held-out tasks: 8 needs-lookup, 8 direct) ===")
+    print(
+        f"=== Pre-training Eval ({len(eval_items)} held-out tasks: "
+        "50% needs-lookup, 50% direct) ==="
+    )
     before = _eval_policy(trainer.model, tokenizer, eval_items, eval_map, "BEFORE")
 
-    print("\n=== Running 20 GRPO Steps with SGFGRPORolloutWrapper + env_mask ===")
+    print(f"\n=== Running {args.steps} GRPO Steps with SGFGRPORolloutWrapper + env_mask ===")
     trainer.train()
 
-    print("\n=== Post-training Eval (16 held-out tasks: 8 needs-lookup, 8 direct) ===")
+    print(
+        f"\n=== Post-training Eval ({len(eval_items)} held-out tasks: "
+        "50% needs-lookup, 50% direct) ==="
+    )
     after = _eval_policy(trainer.model, tokenizer, eval_items, eval_map, "AFTER")
 
-    out_path = Path(__file__).resolve().parents[1] / "benchmarks" / "grpo_lookup_run.json"
+    out_path = Path(__file__).resolve().parents[1] / "benchmarks" / args.out
     out_path.write_text(
         json.dumps(
             {
                 "model": MODEL_ID,
-                "steps": 20,
+                "steps": args.steps,
+                "lr": args.lr,
                 "before": before,
                 "after": after,
                 "log_history": trainer.state.log_history,
