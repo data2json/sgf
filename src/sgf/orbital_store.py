@@ -629,10 +629,13 @@ class OrbitalStore:
                     if len(self._recent_vecs) > nov_window:
                         self._recent_vecs.pop(0)
 
-            if admit_by_novelty is False:
+            ea_key, entity_keys = extract_entity_and_attr(span_text)
+            if admit_by_novelty is False and ea_key is None:
                 continue
-            if admit_by_novelty is None and not should_admit_statement(
-                max_nll, mean_nll, span_text, self.heuristics
+            if (
+                admit_by_novelty is None
+                and ea_key is None
+                and not should_admit_statement(max_nll, mean_nll, span_text, self.heuristics)
             ):
                 continue
 
@@ -651,7 +654,6 @@ class OrbitalStore:
                 ctx_ids = prev_ids[-need_prev:] + all_ids[:tok_start]
             ctx_text = tokenizer.decode(ctx_ids, skip_special_tokens=True) if ctx_ids else ""
 
-            ea_key, entity_keys = extract_entity_and_attr(span_text)
             rec = OrbitalRecord(
                 record_id=self._next_id,
                 statement_text=span_text,

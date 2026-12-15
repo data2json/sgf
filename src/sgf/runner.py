@@ -119,10 +119,16 @@ class SGFRunner:
         if layers_mod is None or len(layers_mod) == 0:
             return
         num_layers = len(layers_mod)
-        layer_idx = min(
+        target_idx = min(
             num_layers - 1,
-            max(0, int(self.config.heuristics.dense_layer_fraction * num_layers)),
+            max(0, int(round(self.config.heuristics.dense_layer_fraction * num_layers))),
         )
+        # Prefer the nearest global full-attention layer (hybrid models like Qwen3.5)
+        global_indices = sorted(self.cache.field_layers.keys())
+        if global_indices:
+            layer_idx = min(global_indices, key=lambda idx: (abs(idx - target_idx), idx))
+        else:
+            layer_idx = target_idx
 
         def _hook(_mod: Any, _inp: Any, out: Any) -> None:
             if not self._capture_hidden:

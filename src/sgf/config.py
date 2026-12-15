@@ -50,8 +50,8 @@ class SGFHeuristicsConfig(BaseModel):
 
     # --- 4.4 Dense hidden-state retrieval & semantic novelty gating ---
     enable_dense_retrieval: bool = Field(default=True)
-    dense_layer_fraction: float = Field(default=0.80, gt=0.0, le=1.0)
-    dense_novelty_cos_threshold: float = Field(default=0.45, ge=-1.0, le=1.0)
+    dense_layer_fraction: float = Field(default=0.75, gt=0.0, le=1.0)
+    dense_novelty_cos_threshold: float = Field(default=0.52, ge=-1.0, le=1.0)
     dense_novelty_min_matches: int = Field(default=2, ge=1)
     dense_novelty_window: int = Field(default=8, ge=2)
     dense_stage1_weight: float = Field(default=1.0, ge=0.0)
