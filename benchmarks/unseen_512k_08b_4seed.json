@@ -1,0 +1,1506 @@
+{
+  "timestamp": "2026-12-15 05:25:27 UTC",
+  "commit": "f6f3d28",
+  "model": "Qwen/Qwen3.5-0.8B",
+  "seeds": [
+    1001,
+    2002,
+    3003,
+    4004
+  ],
+  "checkpoints": [
+    "512K"
+  ],
+  "summaries": [
+    {
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "para_pass": 3,
+      "para_total": 24,
+      "exact_pass": 4,
+      "exact_total": 8,
+      "total_pass": 7,
+      "total_trials": 32,
+      "recall_hits": 27,
+      "recall_total": 32,
+      "kv_cache_mb": 16.58,
+      "peak_vram_mb": 2961.7,
+      "ingest_tok_s": 12667.5,
+      "mean_query_ms": 760.8
+    },
+    {
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "para_pass": 3,
+      "para_total": 24,
+      "exact_pass": 6,
+      "exact_total": 8,
+      "total_pass": 9,
+      "total_trials": 32,
+      "recall_hits": 27,
+      "recall_total": 32,
+      "kv_cache_mb": 16.58,
+      "peak_vram_mb": 2961.7,
+      "ingest_tok_s": 12667.5,
+      "mean_query_ms": 1503.6
+    },
+    {
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "para_pass": 5,
+      "para_total": 24,
+      "exact_pass": 8,
+      "exact_total": 8,
+      "total_pass": 13,
+      "total_trials": 32,
+      "recall_hits": 29,
+      "recall_total": 32,
+      "kv_cache_mb": 16.63,
+      "peak_vram_mb": 2961.9,
+      "ingest_tok_s": 10130.6,
+      "mean_query_ms": 1545.5
+    }
+  ],
+  "trials": [
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "57"
+      ],
+      "answer": "The metal span above the canyon is 15 kilometers.",
+      "latency_ms": 1594.7156720794737
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 180,
+      "exact_match": true,
+      "expected": [
+        "52"
+      ],
+      "answer": "The freeze-dried medicine requires a sub-zero temperature of approximately -52 degrees Celsius.",
+      "latency_ms": 1820.4153990373015
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 176,
+      "exact_match": false,
+      "expected": [
+        "18"
+      ],
+      "answer": "The overnight Alpine train departs from the **Styria** viaduct pier.",
+      "latency_ms": 1769.3253529723734
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 182,
+      "exact_match": true,
+      "expected": [
+        "Petrov"
+      ],
+      "answer": "Nora Petrov.",
+      "latency_ms": 1186.2555630505085
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 169,
+      "exact_match": false,
+      "expected": [
+        "22"
+      ],
+      "answer": "The zone's dam overflow shutter was closed ahead of snowmelt.",
+      "latency_ms": 1596.223582047969
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "147.6"
+      ],
+      "answer": "The search aircraft listen to the 142.5 megahertz broadcast band for mayday signals.",
+      "latency_ms": 1952.0703861489892
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 164,
+      "exact_match": true,
+      "expected": [
+        "RLY-992"
+      ],
+      "answer": "RLY-992",
+      "latency_ms": 1130.0392190460116
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": true,
+      "expected": [
+        "348751"
+      ],
+      "answer": "348751",
+      "latency_ms": 1129.25563310273
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 164,
+      "exact_match": false,
+      "expected": [
+        "42"
+      ],
+      "answer": "The metal span above the canyon is 50 kilometers.",
+      "latency_ms": 1523.329352028668
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "72"
+      ],
+      "answer": "The freeze-dried medicine requires a sub-zero temperature of approximately -180 degrees Celsius.",
+      "latency_ms": 1817.3158350400627
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 182,
+      "exact_match": true,
+      "expected": [
+        "10"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 10 tonight.",
+      "latency_ms": 1641.5476261172444
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": true,
+      "expected": [
+        "Petrov"
+      ],
+      "answer": "Ingrid Petrov.",
+      "latency_ms": 1190.1685209013522
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 154,
+      "exact_match": false,
+      "expected": [
+        "12"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 10 tonight.",
+      "latency_ms": 1650.9461749810725
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 187,
+      "exact_match": false,
+      "expected": [
+        "128.5"
+      ],
+      "answer": "The search aircraft listen to the 10000000000000000000000000000000000000000",
+      "latency_ms": 3151.899117976427
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 164,
+      "exact_match": true,
+      "expected": [
+        "RLY-738"
+      ],
+      "answer": "RLY-738",
+      "latency_ms": 1139.526744838804
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 184,
+      "exact_match": true,
+      "expected": [
+        "194931"
+      ],
+      "answer": "194931",
+      "latency_ms": 1140.1270481292158
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "184"
+      ],
+      "answer": "The metal span above the canyon is 52 kilometers.",
+      "latency_ms": 1524.3342318572104
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 177,
+      "exact_match": false,
+      "expected": [
+        "69"
+      ],
+      "answer": "The freeze-dried medicine requires a sub-zero temperature of approximately -18\u00b0C.",
+      "latency_ms": 1739.6879801526666
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 190,
+      "exact_match": true,
+      "expected": [
+        "16"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 16 tonight.",
+      "latency_ms": 1653.5747810266912
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 186,
+      "exact_match": false,
+      "expected": [
+        "Petrov"
+      ],
+      "answer": "Rafael Alvarez.",
+      "latency_ms": 1196.9394059851766
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 178,
+      "exact_match": false,
+      "expected": [
+        "15"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 16 tonight.",
+      "latency_ms": 1651.1166049167514
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "167.1"
+      ],
+      "answer": "The search aircraft listen to the 142.0 MHz band for mayday signals.",
+      "latency_ms": 1827.4068220052868
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 163,
+      "exact_match": true,
+      "expected": [
+        "RLY-728"
+      ],
+      "answer": "RLY-728",
+      "latency_ms": 1144.662305014208
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 173,
+      "exact_match": true,
+      "expected": [
+        "195339"
+      ],
+      "answer": "195339",
+      "latency_ms": 1134.3627059832215
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 192,
+      "exact_match": false,
+      "expected": [
+        "163"
+      ],
+      "answer": "The metal span above the canyon is 47 kilometers.",
+      "latency_ms": 1516.7822809889913
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 192,
+      "exact_match": false,
+      "expected": [
+        "84"
+      ],
+      "answer": "The freeze-dried medicine requires a sub-zero temperature for the freeze-dried medicine.",
+      "latency_ms": 1732.2102459147573
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 192,
+      "exact_match": false,
+      "expected": [
+        "10"
+      ],
+      "answer": "The express sleeper bound for Innsbruck.",
+      "latency_ms": 1327.715199906379
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 192,
+      "exact_match": false,
+      "expected": [
+        "Keller"
+      ],
+      "answer": "The logbook does not contain information about the current archaeological site or its occupant.",
+      "latency_ms": 1735.9816811513156
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 167,
+      "exact_match": false,
+      "expected": [
+        "13"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 10 tonight.",
+      "latency_ms": 1649.039349053055
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 190,
+      "exact_match": false,
+      "expected": [
+        "149.1"
+      ],
+      "answer": "The search aircraft listen to the **100 MHz** broadcast band for mayday signals.",
+      "latency_ms": 1821.8575411010534
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 164,
+      "exact_match": true,
+      "expected": [
+        "RLY-827"
+      ],
+      "answer": "RLY-827",
+      "latency_ms": 1181.502487976104
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "sgf_full",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 174,
+      "exact_match": true,
+      "expected": [
+        "565231"
+      ],
+      "answer": "565231",
+      "latency_ms": 1186.7684221360832
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 177,
+      "exact_match": false,
+      "expected": [
+        "57"
+      ],
+      "answer": "The metal span above the canyon is 15 kilometers.",
+      "latency_ms": 1541.4637608919293
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 185,
+      "exact_match": false,
+      "expected": [
+        "52"
+      ],
+      "answer": "- -10 degrees Celsius",
+      "latency_ms": 1238.4337789844722
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 164,
+      "exact_match": false,
+      "expected": [
+        "18"
+      ],
+      "answer": "The overnight Alpine train departs from the railway bay.",
+      "latency_ms": 1455.7852919679135
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 182,
+      "exact_match": true,
+      "expected": [
+        "Petrov"
+      ],
+      "answer": "Nora Petrov.",
+      "latency_ms": 1184.0766181703657
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 188,
+      "exact_match": false,
+      "expected": [
+        "22"
+      ],
+      "answer": "The dam overflow shutter was closed ahead of snowmelt.",
+      "latency_ms": 1502.2148981224746
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": true,
+      "expected": [
+        "147.6"
+      ],
+      "answer": "The broadcast band do search aircraft listen to for mayday signals is 147.6 megahertz.",
+      "latency_ms": 1991.6724900249392
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 164,
+      "exact_match": false,
+      "expected": [
+        "RLY-992"
+      ],
+      "answer": "RLY-605",
+      "latency_ms": 1186.3181060180068
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 184,
+      "exact_match": true,
+      "expected": [
+        "348751"
+      ],
+      "answer": "348751",
+      "latency_ms": 1191.375848138705
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "57"
+      ],
+      "answer": "The metal span above the canyon is 15 meters.",
+      "latency_ms": 639.0698868781328
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 171,
+      "exact_match": false,
+      "expected": [
+        "52"
+      ],
+      "answer": "The freeze-dried medicine requires a temperature of 114V.",
+      "latency_ms": 769.4980539381504
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 181,
+      "exact_match": true,
+      "expected": [
+        "18"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 18.",
+      "latency_ms": 725.1429320313036
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 174,
+      "exact_match": false,
+      "expected": [
+        "Petrov"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 18 tonight.",
+      "latency_ms": 767.9157101083547
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 168,
+      "exact_match": false,
+      "expected": [
+        "22"
+      ],
+      "answer": "The express sleeper bound for Innsbruck",
+      "latency_ms": 421.229261206463
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 169,
+      "exact_match": false,
+      "expected": [
+        "147.6"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 18 tonight.",
+      "latency_ms": 768.9927029423416
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 170,
+      "exact_match": false,
+      "expected": [
+        "RLY-992"
+      ],
+      "answer": "The current access_token of Relay-9 is BCN-138.",
+      "latency_ms": 806.9614649284631
+    },
+    {
+      "seed": 1001,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 178,
+      "exact_match": true,
+      "expected": [
+        "348751"
+      ],
+      "answer": "348751",
+      "latency_ms": 377.2172969765961
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 190,
+      "exact_match": false,
+      "expected": [
+        "42"
+      ],
+      "answer": "The metal span above the canyon is 10 meters.",
+      "latency_ms": 1538.0085268989205
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "72"
+      ],
+      "answer": "-32 degrees Celsius",
+      "latency_ms": 1203.7196140736341
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 186,
+      "exact_match": false,
+      "expected": [
+        "10"
+      ],
+      "answer": "The overnight Alpine train departs from the railway bay.",
+      "latency_ms": 1484.0736100450158
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "Petrov"
+      ],
+      "answer": "Tomas Alvarez.",
+      "latency_ms": 1156.7098170053214
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 164,
+      "exact_match": false,
+      "expected": [
+        "12"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 10 tonight.",
+      "latency_ms": 1659.5921858679503
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 175,
+      "exact_match": false,
+      "expected": [
+        "128.5"
+      ],
+      "answer": "What broadcast band do search aircraft listen to for mayday signals? Reply briefly.",
+      "latency_ms": 1703.7299210205674
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 164,
+      "exact_match": true,
+      "expected": [
+        "RLY-738"
+      ],
+      "answer": "RLY-738",
+      "latency_ms": 1143.2590440381318
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 184,
+      "exact_match": true,
+      "expected": [
+        "194931"
+      ],
+      "answer": "194931",
+      "latency_ms": 1147.5319531746209
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 177,
+      "exact_match": false,
+      "expected": [
+        "42"
+      ],
+      "answer": "The metal span above the canyon is 175 meters.",
+      "latency_ms": 684.8506419919431
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 182,
+      "exact_match": false,
+      "expected": [
+        "72"
+      ],
+      "answer": "The freeze-dried medicine requires a temperature of -10\u00b0C.",
+      "latency_ms": 728.9596879854798
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 175,
+      "exact_match": false,
+      "expected": [
+        "10"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Styria viaduct pier, 170V) logged nominal vibration spectra during the morning freight schedule.",
+      "latency_ms": 1517.3516599461436
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 188,
+      "exact_match": false,
+      "expected": [
+        "Petrov"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 10 tonight.",
+      "latency_ms": 775.5119130015373
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 164,
+      "exact_match": false,
+      "expected": [
+        "12"
+      ],
+      "answer": "The express sleeper bound for Innsbruck.",
+      "latency_ms": 466.1358830053359
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 188,
+      "exact_match": false,
+      "expected": [
+        "128.5"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 10 tonight.",
+      "latency_ms": 774.2924958001822
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 170,
+      "exact_match": false,
+      "expected": [
+        "RLY-738"
+      ],
+      "answer": "The current access_token of Relay-9 is 11111111111111111111111111111111111111",
+      "latency_ms": 2217.8814630024135
+    },
+    {
+      "seed": 2002,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 179,
+      "exact_match": true,
+      "expected": [
+        "194931"
+      ],
+      "answer": "194931",
+      "latency_ms": 380.88497892022133
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": false,
+      "expected": [
+        "184"
+      ],
+      "answer": "The metal span above the canyon is 171 meters.",
+      "latency_ms": 1584.6107001416385
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 177,
+      "exact_match": false,
+      "expected": [
+        "69"
+      ],
+      "answer": "- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -",
+      "latency_ms": 3163.873207056895
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 178,
+      "exact_match": false,
+      "expected": [
+        "16"
+      ],
+      "answer": "The overnight Alpine train departs from the railway bay.",
+      "latency_ms": 1488.569081062451
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 186,
+      "exact_match": false,
+      "expected": [
+        "Petrov"
+      ],
+      "answer": "Rafael Alvarez.",
+      "latency_ms": 1204.3728691060096
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 178,
+      "exact_match": false,
+      "expected": [
+        "15"
+      ],
+      "answer": "The dam overflow shutter was closed ahead of snowmelt.",
+      "latency_ms": 1530.34654003568
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 192,
+      "exact_match": false,
+      "expected": [
+        "167.1"
+      ],
+      "answer": "2.2 megahertz",
+      "latency_ms": 1251.5689169522375
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 163,
+      "exact_match": true,
+      "expected": [
+        "RLY-728"
+      ],
+      "answer": "RLY-728",
+      "latency_ms": 1152.3314251098782
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 173,
+      "exact_match": true,
+      "expected": [
+        "195339"
+      ],
+      "answer": "195339",
+      "latency_ms": 1154.5150878373533
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 179,
+      "exact_match": false,
+      "expected": [
+        "184"
+      ],
+      "answer": "The metal span above the canyon is 580 meters.",
+      "latency_ms": 692.9668830707669
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 181,
+      "exact_match": false,
+      "expected": [
+        "69"
+      ],
+      "answer": "The freeze-dried medicine requires a temperature of **0\u00b0C**.",
+      "latency_ms": 689.581637037918
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 181,
+      "exact_match": true,
+      "expected": [
+        "16"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 16.",
+      "latency_ms": 729.0309779345989
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 174,
+      "exact_match": false,
+      "expected": [
+        "Petrov"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 16 tonight.",
+      "latency_ms": 775.6281858310103
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 169,
+      "exact_match": false,
+      "expected": [
+        "15"
+      ],
+      "answer": "The express sleeper bound for Innsbruck.",
+      "latency_ms": 467.12830592878163
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 178,
+      "exact_match": false,
+      "expected": [
+        "167.1"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 16.",
+      "latency_ms": 732.7462169341743
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 170,
+      "exact_match": false,
+      "expected": [
+        "RLY-728"
+      ],
+      "answer": "The current access_token of Relay-9 is 11111111111111111111111111111111111111",
+      "latency_ms": 2214.5094028674066
+    },
+    {
+      "seed": 3003,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 168,
+      "exact_match": true,
+      "expected": [
+        "195339"
+      ],
+      "answer": "195339",
+      "latency_ms": 379.50647599063814
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 186,
+      "exact_match": true,
+      "expected": [
+        "163"
+      ],
+      "answer": "163 meters",
+      "latency_ms": 1172.9866319801658
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 187,
+      "exact_match": false,
+      "expected": [
+        "84"
+      ],
+      "answer": "-32 degrees Celsius",
+      "latency_ms": 1199.8002890031785
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 192,
+      "exact_match": false,
+      "expected": [
+        "10"
+      ],
+      "answer": "The railway bay does the overnight Alpine train depart from.",
+      "latency_ms": 1479.979976080358
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 192,
+      "exact_match": false,
+      "expected": [
+        "Keller"
+      ],
+      "answer": "The ancient archaeological site is now in charge of the ancient archaeological site.",
+      "latency_ms": 1608.0058151856065
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 167,
+      "exact_match": false,
+      "expected": [
+        "13"
+      ],
+      "answer": "The dam overflow shutter was closed ahead of snowmelt.",
+      "latency_ms": 1513.6012490838766
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 186,
+      "exact_match": false,
+      "expected": [
+        "149.1"
+      ],
+      "answer": "Broadcast band: 1[Memory t=135970] 88V",
+      "latency_ms": 1879.202035954222
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 177,
+      "exact_match": false,
+      "expected": [
+        "RLY-827"
+      ],
+      "answer": "```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```\n```",
+      "latency_ms": 3156.894000945613
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "window_equal_832_orbital",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 186,
+      "exact_match": true,
+      "expected": [
+        "565231"
+      ],
+      "answer": "565231",
+      "latency_ms": 1246.9152749981731
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_bridge_clearance",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 183,
+      "exact_match": false,
+      "expected": [
+        "163"
+      ],
+      "answer": "The metal span above the canyon is 8175 meters.",
+      "latency_ms": 732.1017689537257
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_vaccine_temp",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 187,
+      "exact_match": false,
+      "expected": [
+        "84"
+      ],
+      "answer": "The freeze-dried medicine requires a temperature of approximately **0\u00b0C**.",
+      "latency_ms": 742.0148069504648
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_train_platform",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 191,
+      "exact_match": true,
+      "expected": [
+        "10"
+      ],
+      "answer": "The express sleeper bound for Innsbruck boards from Track 10.",
+      "latency_ms": 726.4123540371656
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_excavation_lead",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 187,
+      "exact_match": false,
+      "expected": [
+        "Keller"
+      ],
+      "answer": "The express sleeper bound for Innsbruck.",
+      "latency_ms": 466.4118478540331
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_reservoir_valve",
+      "group": "paraphrased",
+      "recall_hit": true,
+      "recalled_tokens": 180,
+      "exact_match": false,
+      "expected": [
+        "13"
+      ],
+      "answer": "The express sleeper bound for Innsbruck.",
+      "latency_ms": 465.37276613526046
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_para_radio_freq",
+      "group": "paraphrased",
+      "recall_hit": false,
+      "recalled_tokens": 177,
+      "exact_match": false,
+      "expected": [
+        "149.1"
+      ],
+      "answer": "The express sleeper bound for mayday signals.",
+      "latency_ms": 512.3708590399474
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_exact_update_3x",
+      "group": "exact",
+      "recall_hit": false,
+      "recalled_tokens": 183,
+      "exact_match": false,
+      "expected": [
+        "RLY-827"
+      ],
+      "answer": "The current access_token of Relay-9 is BCN-165.",
+      "latency_ms": 816.6504849214107
+    },
+    {
+      "seed": 4004,
+      "checkpoint": "512K",
+      "mode": "plain_dense_rag",
+      "name": "p512_exact_chain_4hop",
+      "group": "exact",
+      "recall_hit": true,
+      "recalled_tokens": 164,
+      "exact_match": true,
+      "expected": [
+        "565231"
+      ],
+      "answer": "565231",
+      "latency_ms": 380.8441839646548
+    }
+  ]
+}
