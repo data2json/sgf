@@ -1,9 +1,9 @@
-# Untuned Multi-Seed Held-Out Orbital Recall Benchmark (`128K` Tokens × 3 Seeds)
+# Multi-Seed Diverse-Format Orbital Recall Regression Benchmark (`128K` Tokens × 3 Seeds)
 
-- **Timestamp:** 2026-12-15 02:24:37 UTC
-- **Git commit:** `7afe1f1`
+- **Timestamp:** 2026-12-15 02:34:24 UTC
+- **Git commit:** `a49bb10`
 - **Model & Hardware:** `Qwen/Qwen3.5-0.8B` (`bfloat16`, greedy `temperature=0.0`) on NVIDIA RTX 4090
-- **Protocol:** `3` seeds (`[101, 202, 303]`) × `8` held-out probe formats = **`24` trials** at `131,072` tokens/seed on a disjoint archive prose corpus with randomized insertion depths and target values (zero retrieval tuning against these templates)
+- **Protocol:** `3` seeds (`[101, 202, 303]`) × `8` diverse probe formats = **`24` trials** at `131,072` tokens/seed on a disjoint archive prose corpus with randomized insertion depths and target values. Originally run untuned on `a12ae35` (`18/24` / `75.0%`), where it exposed EOF summary live-window filtering and assignment-RHS punctuation bugs fixed in `7afe1f1`; now tracked as a regression suite.
 - **Aggregate Results:** **`24/24` (`100.0%`)** `orbital_recall_hit_rate`, **`24/24` (`100.0%`)** `end_to_end_accuracy`
 
 ## Per-Category Summary

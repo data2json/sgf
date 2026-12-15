@@ -1,0 +1,320 @@
+{
+  "timestamp_utc": "2026-12-15 02:35:17 UTC",
+  "git_commit": "a49bb10",
+  "model": "Qwen/Qwen3.5-0.8B",
+  "context_tokens_per_seed": 131072,
+  "seeds": [
+    404,
+    505,
+    606
+  ],
+  "total_trials": 18,
+  "orbital_recall_hits": 18,
+  "orbital_recall_hit_rate": 1.0,
+  "end_to_end_matches": 15,
+  "end_to_end_accuracy": 0.8333,
+  "per_category": [
+    {
+      "category": "quoted_radio_speech",
+      "trials": 3,
+      "recall_hits": 3,
+      "answer_matches": 3
+    },
+    {
+      "category": "parenthetical_badge",
+      "trials": 3,
+      "recall_hits": 3,
+      "answer_matches": 3
+    },
+    {
+      "category": "calendar_date_event",
+      "trials": 3,
+      "recall_hits": 3,
+      "answer_matches": 3
+    },
+    {
+      "category": "prose_alias_3hop",
+      "trials": 3,
+      "recall_hits": 3,
+      "answer_matches": 2
+    },
+    {
+      "category": "multikey_three_facts",
+      "trials": 3,
+      "recall_hits": 3,
+      "answer_matches": 1
+    },
+    {
+      "category": "manifest_correction",
+      "trials": 3,
+      "recall_hits": 3,
+      "answer_matches": 3
+    }
+  ],
+  "trials": [
+    {
+      "seed": 404,
+      "category": "quoted_radio_speech",
+      "recalled_records": 1,
+      "recalled_kv_tokens": 28,
+      "recall_hit": true,
+      "expected": [
+        "CH-21"
+      ],
+      "forbidden": [],
+      "answer": "Channel CH-21.",
+      "answer_match": true,
+      "latency_ms": 475.0
+    },
+    {
+      "seed": 404,
+      "category": "parenthetical_badge",
+      "recalled_records": 1,
+      "recalled_kv_tokens": 34,
+      "recall_hit": true,
+      "expected": [
+        "OU-7649"
+      ],
+      "forbidden": [],
+      "answer": "OU-7649",
+      "answer_match": true,
+      "latency_ms": 439.1
+    },
+    {
+      "seed": 404,
+      "category": "calendar_date_event",
+      "recalled_records": 1,
+      "recalled_kv_tokens": 37,
+      "recall_hit": true,
+      "expected": [
+        "January 17, 1970"
+      ],
+      "forbidden": [],
+      "answer": "January 17, 1970",
+      "answer_match": true,
+      "latency_ms": 618.3
+    },
+    {
+      "seed": 404,
+      "category": "prose_alias_3hop",
+      "recalled_records": 3,
+      "recalled_kv_tokens": 68,
+      "recall_hit": true,
+      "expected": [
+        "814755"
+      ],
+      "forbidden": [],
+      "answer": "814755",
+      "answer_match": true,
+      "latency_ms": 536.0
+    },
+    {
+      "seed": 404,
+      "category": "multikey_three_facts",
+      "recalled_records": 3,
+      "recalled_kv_tokens": 72,
+      "recall_hit": true,
+      "expected": [
+        "MK-148",
+        "MK-570",
+        "MK-768"
+      ],
+      "forbidden": [],
+      "answer": "*   **Alpha:** MK-148\n*   **Beta:** MK-570\n*   **Gamma:** MK-768",
+      "answer_match": true,
+      "latency_ms": 1715.4
+    },
+    {
+      "seed": 404,
+      "category": "manifest_correction",
+      "recalled_records": 2,
+      "recalled_kv_tokens": 57,
+      "recall_hit": true,
+      "expected": [
+        "4919"
+      ],
+      "forbidden": [
+        "2822"
+      ],
+      "answer": "4919 tons.",
+      "answer_match": true,
+      "latency_ms": 486.4
+    },
+    {
+      "seed": 505,
+      "category": "quoted_radio_speech",
+      "recalled_records": 1,
+      "recalled_kv_tokens": 28,
+      "recall_hit": true,
+      "expected": [
+        "CH-29"
+      ],
+      "forbidden": [],
+      "answer": "Channel CH-29.",
+      "answer_match": true,
+      "latency_ms": 440.3
+    },
+    {
+      "seed": 505,
+      "category": "parenthetical_badge",
+      "recalled_records": 1,
+      "recalled_kv_tokens": 34,
+      "recall_hit": true,
+      "expected": [
+        "OU-5208"
+      ],
+      "forbidden": [],
+      "answer": "OU-5208",
+      "answer_match": true,
+      "latency_ms": 439.1
+    },
+    {
+      "seed": 505,
+      "category": "calendar_date_event",
+      "recalled_records": 1,
+      "recalled_kv_tokens": 36,
+      "recall_hit": true,
+      "expected": [
+        "May 9, 1986"
+      ],
+      "forbidden": [],
+      "answer": "May 9, 1986.",
+      "answer_match": true,
+      "latency_ms": 621.4
+    },
+    {
+      "seed": 505,
+      "category": "prose_alias_3hop",
+      "recalled_records": 3,
+      "recalled_kv_tokens": 68,
+      "recall_hit": true,
+      "expected": [
+        "835735"
+      ],
+      "forbidden": [],
+      "answer": "102000",
+      "answer_match": false,
+      "latency_ms": 540.9
+    },
+    {
+      "seed": 505,
+      "category": "multikey_three_facts",
+      "recalled_records": 3,
+      "recalled_kv_tokens": 72,
+      "recall_hit": true,
+      "expected": [
+        "MK-340",
+        "MK-550",
+        "MK-973"
+      ],
+      "forbidden": [],
+      "answer": "*   **Inventory Parcel Alpha:** Customs tag **MK-340**\n*   **Inventory Parcel Beta:** Customs tag **MK-550**\n*   **Inventory Parcel Gamma",
+      "answer_match": false,
+      "latency_ms": 2127.0
+    },
+    {
+      "seed": 505,
+      "category": "manifest_correction",
+      "recalled_records": 2,
+      "recalled_kv_tokens": 56,
+      "recall_hit": true,
+      "expected": [
+        "6969"
+      ],
+      "forbidden": [
+        "3385"
+      ],
+      "answer": "6969 tons",
+      "answer_match": true,
+      "latency_ms": 443.1
+    },
+    {
+      "seed": 606,
+      "category": "quoted_radio_speech",
+      "recalled_records": 1,
+      "recalled_kv_tokens": 28,
+      "recall_hit": true,
+      "expected": [
+        "CH-17"
+      ],
+      "forbidden": [],
+      "answer": "Channel CH-17.",
+      "answer_match": true,
+      "latency_ms": 440.0
+    },
+    {
+      "seed": 606,
+      "category": "parenthetical_badge",
+      "recalled_records": 1,
+      "recalled_kv_tokens": 34,
+      "recall_hit": true,
+      "expected": [
+        "OU-6939"
+      ],
+      "forbidden": [],
+      "answer": "OU-6939",
+      "answer_match": true,
+      "latency_ms": 439.7
+    },
+    {
+      "seed": 606,
+      "category": "calendar_date_event",
+      "recalled_records": 1,
+      "recalled_kv_tokens": 37,
+      "recall_hit": true,
+      "expected": [
+        "November 14, 2007"
+      ],
+      "forbidden": [],
+      "answer": "November 14, 2007",
+      "answer_match": true,
+      "latency_ms": 625.8
+    },
+    {
+      "seed": 606,
+      "category": "prose_alias_3hop",
+      "recalled_records": 3,
+      "recalled_kv_tokens": 68,
+      "recall_hit": true,
+      "expected": [
+        "467241"
+      ],
+      "forbidden": [],
+      "answer": "467241",
+      "answer_match": true,
+      "latency_ms": 543.3
+    },
+    {
+      "seed": 606,
+      "category": "multikey_three_facts",
+      "recalled_records": 3,
+      "recalled_kv_tokens": 72,
+      "recall_hit": true,
+      "expected": [
+        "MK-168",
+        "MK-632",
+        "MK-943"
+      ],
+      "forbidden": [],
+      "answer": "*   **Inventory Parcel Alpha:** Customs tag MK-168\n*   **Inventory Parcel Beta:** Customs tag MK-632\n*   **Inventory Parcel Gamma:** Customs tag MK",
+      "answer_match": false,
+      "latency_ms": 2098.2
+    },
+    {
+      "seed": 606,
+      "category": "manifest_correction",
+      "recalled_records": 2,
+      "recalled_kv_tokens": 57,
+      "recall_hit": true,
+      "expected": [
+        "5440"
+      ],
+      "forbidden": [
+        "3054"
+      ],
+      "answer": "5440 tons",
+      "answer_match": true,
+      "latency_ms": 442.9
+    }
+  ]
+}

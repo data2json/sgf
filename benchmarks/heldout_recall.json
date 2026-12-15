@@ -1,6 +1,6 @@
 {
-  "timestamp_utc": "2026-12-15 02:24:37 UTC",
-  "git_commit": "7afe1f1",
+  "timestamp_utc": "2026-12-15 02:34:24 UTC",
+  "git_commit": "a49bb10",
   "model": "Qwen/Qwen3.5-0.8B",
   "context_tokens_per_seed": 131072,
   "seeds": [
@@ -76,7 +76,7 @@
       "forbidden": [],
       "answer": "Inspector Elena Vance sealed crate CR-4190 inside cellar bay seven.",
       "answer_match": true,
-      "latency_ms": 959.5
+      "latency_ms": 948.9
     },
     {
       "seed": 101,
@@ -90,7 +90,7 @@
       "forbidden": [],
       "answer": "b7a4-ef2ccd",
       "answer_match": true,
-      "latency_ms": 543.3
+      "latency_ms": 541.0
     },
     {
       "seed": 101,
@@ -105,7 +105,7 @@
       "forbidden": [],
       "answer": "Berth B14 was assigned to the freighter Calla, and berth B93 was assigned to the tugboat Heron.",
       "answer_match": true,
-      "latency_ms": 1548.9
+      "latency_ms": 1542.3
     },
     {
       "seed": 101,
@@ -121,7 +121,7 @@
       ],
       "answer": "Rowan's current locker_pin is 612471.",
       "answer_match": true,
-      "latency_ms": 900.4
+      "latency_ms": 878.7
     },
     {
       "seed": 101,
@@ -137,7 +137,7 @@
       ],
       "answer": "Gate G55.",
       "answer_match": true,
-      "latency_ms": 452.1
+      "latency_ms": 454.7
     },
     {
       "seed": 101,
@@ -153,7 +153,7 @@
       ],
       "answer": "402537",
       "answer_match": true,
-      "latency_ms": 653.9
+      "latency_ms": 651.8
     },
     {
       "seed": 101,
@@ -167,7 +167,7 @@
       "forbidden": [],
       "answer": "819.38 kilopascals.",
       "answer_match": true,
-      "latency_ms": 685.8
+      "latency_ms": 684.2
     },
     {
       "seed": 101,
@@ -181,7 +181,7 @@
       "forbidden": [],
       "answer": "1629",
       "answer_match": true,
-      "latency_ms": 356.2
+      "latency_ms": 357.6
     },
     {
       "seed": 202,
@@ -195,7 +195,7 @@
       "forbidden": [],
       "answer": "CR-7316",
       "answer_match": true,
-      "latency_ms": 450.8
+      "latency_ms": 451.3
     },
     {
       "seed": 202,
@@ -209,7 +209,7 @@
       "forbidden": [],
       "answer": "f018-d1a1de",
       "answer_match": true,
-      "latency_ms": 596.0
+      "latency_ms": 591.0
     },
     {
       "seed": 202,
@@ -224,7 +224,7 @@
       "forbidden": [],
       "answer": "Berth B23 was assigned to the freighter Calla, and berth B63 was assigned to the tugboat Heron.",
       "answer_match": true,
-      "latency_ms": 1542.9
+      "latency_ms": 1539.6
     },
     {
       "seed": 202,
@@ -240,7 +240,7 @@
       ],
       "answer": "708668",
       "answer_match": true,
-      "latency_ms": 450.4
+      "latency_ms": 448.7
     },
     {
       "seed": 202,
@@ -256,7 +256,7 @@
       ],
       "answer": "Gate G68.",
       "answer_match": true,
-      "latency_ms": 453.8
+      "latency_ms": 456.3
     },
     {
       "seed": 202,
@@ -272,7 +272,7 @@
       ],
       "answer": "564165",
       "answer_match": true,
-      "latency_ms": 651.5
+      "latency_ms": 654.3
     },
     {
       "seed": 202,
@@ -286,7 +286,7 @@
       "forbidden": [],
       "answer": "572.15 kilopascals",
       "answer_match": true,
-      "latency_ms": 638.7
+      "latency_ms": 641.7
     },
     {
       "seed": 202,
@@ -300,7 +300,7 @@
       "forbidden": [],
       "answer": "1568",
       "answer_match": true,
-      "latency_ms": 357.6
+      "latency_ms": 357.5
     },
     {
       "seed": 303,
@@ -314,7 +314,7 @@
       "forbidden": [],
       "answer": "Inspector Elena Vance sealed crate CR-1518 inside cellar bay seven.",
       "answer_match": true,
-      "latency_ms": 915.0
+      "latency_ms": 924.9
     },
     {
       "seed": 303,
@@ -328,7 +328,7 @@
       "forbidden": [],
       "answer": "7af9-63caaa",
       "answer_match": true,
-      "latency_ms": 544.3
+      "latency_ms": 547.7
     },
     {
       "seed": 303,
@@ -343,7 +343,7 @@
       "forbidden": [],
       "answer": "*   **Freighter Calla:** Berth B16\n*   **Tugboat Heron:** Berth B87",
       "answer_match": true,
-      "latency_ms": 1523.1
+      "latency_ms": 1538.8
     },
     {
       "seed": 303,
@@ -359,7 +359,7 @@
       ],
       "answer": "Rowan's current locker_pin is 635620.",
       "answer_match": true,
-      "latency_ms": 860.5
+      "latency_ms": 873.8
     },
     {
       "seed": 303,
@@ -375,7 +375,7 @@
       ],
       "answer": "Gate G74.",
       "answer_match": true,
-      "latency_ms": 448.4
+      "latency_ms": 455.1
     },
     {
       "seed": 303,
@@ -391,7 +391,7 @@
       ],
       "answer": "517626",
       "answer_match": true,
-      "latency_ms": 645.1
+      "latency_ms": 651.9
     },
     {
       "seed": 303,
@@ -405,7 +405,7 @@
       "forbidden": [],
       "answer": "529.71 kilopascals.",
       "answer_match": true,
-      "latency_ms": 678.9
+      "latency_ms": 685.6
     },
     {
       "seed": 303,
@@ -419,7 +419,7 @@
       "forbidden": [],
       "answer": "1544",
       "answer_match": true,
-      "latency_ms": 351.2
+      "latency_ms": 357.9
     }
   ]
 }
