@@ -88,7 +88,8 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _SPLIT_RE = re.compile(r"(?<=[.!?;])\s+|\n+")
 
 # Assignment / entity-attribute patterns
-_ASSIGN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]{0,31})\s*(?::=|=|:)\s*([A-Za-z0-9_.\-'\"]+)")
+_EQ_ASSIGN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]{0,31})\s*(?::=|=)\s*([A-Za-z0-9_.\-'\"]+)")
+_COLON_ASSIGN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]{0,31})\s*:\s*([A-Za-z0-9_.\-'\"]+)")
 _OF_IS_RE = re.compile(
     r"\b(?:the\s+)?([A-Za-z][A-Za-z0-9_ ]{1,24}?)\s+(?:of|for)\s+"
     r"([A-Za-z][A-Za-z0-9_ -]{1,31}?)\s+(?:is(?:\s+now)?|was|equals|now\s+is)\s+([^\s.,;]+)",
@@ -117,8 +118,8 @@ def extract_entity_and_attr(text: str) -> tuple[tuple[str, str] | None, tuple[st
     entities: set[str] = set()
     ea_key: tuple[str, str] | None = None
 
-    # 1. Explicit assignment: V2 = V1, passkey: 94821, etc.
-    for m in _ASSIGN_RE.finditer(text):
+    # 1. Explicit `=` / `:=` assignment: V2 = V1, K1 := 763195 (takes priority over header colons)
+    for m in _EQ_ASSIGN_RE.finditer(text):
         lhs = m.group(1).strip().lower()
         rhs = m.group(2).strip().lower()
         if rhs in _STOPWORDS:
@@ -147,9 +148,27 @@ def extract_entity_and_attr(text: str) -> tuple[tuple[str, str] | None, tuple[st
         if ea_key is None:
             ea_key = (ent, attr)
 
+    # 3b. Standalone `key: value` (only when no `=`, `of/for ... is`, or possessive matched)
+    if ea_key is None:
+        for m_col in _COLON_ASSIGN_RE.finditer(text):
+            lhs = m_col.group(1).strip().lower()
+            rhs = m_col.group(2).strip().lower()
+            if rhs in _STOPWORDS:
+                continue
+            entities.add(lhs)
+            if re.match(r"^[a-z][a-z0-9_]*$", rhs):
+                entities.add(rhs)
+            if lhs not in _STOPWORDS:
+                ea_key = (lhs, "value")
+                break
+
     # 4. Uppercase named entities & alphanumeric variable identifiers (V1, X2, etc.)
     for m_ent in _VAR_OR_ENTITY_RE.finditer(text):
-        val = m_ent.group(0).lower()
+        tok_raw = m_ent.group(0)
+        is_leading = not text[: m_ent.start()].strip("([\"' ")
+        if is_leading and not any(ch.isdigit() for ch in tok_raw) and not tok_raw.isupper():
+            continue
+        val = tok_raw.lower()
         if val not in _STOPWORDS:
             entities.add(val)
 

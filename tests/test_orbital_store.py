@@ -132,6 +132,37 @@ def test_five_hop_variable_tracking_closure() -> None:
         assert any("V5 = V4" in t for t in texts)
         assert any("V1 = 847291" in t for t in texts)
         assert len(selected) == 5
+
+        # Header colons ("Variable log: K2 = K1.") must NOT hijack `entity_attr_key` as ('log',..)
+        from sgf.orbital_recall import filter_superseded_candidates
+
+        colon_hops = [
+            "Variable log: K1 = 763195.",
+            "Variable log: K2 = K1.",
+            "Variable log: K3 = K2.",
+            "Variable log: K4 = K3.",
+            "Variable log: K5 = K4.",
+        ]
+        for idx, stmt in enumerate(colon_hops):
+            store.ingest_text(
+                stmt,
+                torch.full((len(tok.encode(stmt)),), 8.0),
+                true_pos_start=20000 + 1000 * idx,
+                turn_id=2,
+                tokenizer=tok,
+            )
+        sel_k = filter_superseded_candidates(
+            recall.select_stage1(
+                query_text="What is the numeric value of K5?",
+                store=store,
+                live_window_floor=50000,
+                max_hops=5,
+            )
+        )
+        k_texts = [rec.statement_text for rec, _ in sel_k]
+        assert len(sel_k) == 5
+        assert any("K1 = 763195" in t for t in k_texts)
+        assert all(rec.is_active for rec, _ in sel_k)
     finally:
         store.close()
 
@@ -233,3 +264,47 @@ def test_stage2_rehydration_shapes_and_chronological_order() -> None:
             assert cache.field_layers[idx].recalled_len == rehydrated_kv[idx][0].shape[1]
     finally:
         store.close()
+
+
+def test_sgf_cache_ingest_ring_bypass_matches_small_steps() -> None:
+    """Verify `SGFCache._ingest_tokens` ring-bypass matches `< window_size` chunked steps."""
+    torch.manual_seed(777)
+    cfg = _make_mock_config()
+    sgf_cfg = SGFConfig(n_wells=32, bridge_size=8, window_size=24, recalled_max=16)
+    c_bulk = SGFCache(
+        model_config=cfg, sgf_config=sgf_cfg, device="cpu", dtype=torch.float32, anchor_target=6
+    )
+    c_step = SGFCache(
+        model_config=cfg, sgf_config=sgf_cfg, device="cpu", dtype=torch.float32, anchor_target=6
+    )
+
+    total = 215
+    k_all = torch.randn(2, total, 32, dtype=torch.float32)
+    v_all = torch.randn(2, total, 32, dtype=torch.float32)
+    t_all = torch.arange(total, dtype=torch.long)
+
+    ly_b = c_bulk.field_layers[1]
+    ly_s = c_step.field_layers[1]
+
+    # Seed first 43 tokens (anchor=6, window=24, bridge=5 after 1 flush of 8) so bridge_len > 0
+    c_bulk._ingest_tokens(ly_b, k_all[:, :43, :], v_all[:, :43, :], 0, t_all[:43])
+    c_step._ingest_tokens(ly_s, k_all[:, :43, :], v_all[:, :43, :], 0, t_all[:43])
+    assert ly_b.bridge_len == ly_s.bridge_len == 5
+
+    # Bulk ingests remaining 172 tokens (>= window_size=24) in one call; step uses 11-token chunks
+    c_bulk._ingest_tokens(ly_b, k_all[:, 43:, :], v_all[:, 43:, :], 43, t_all[43:])
+    for s in range(43, total, 11):
+        e = min(s + 11, total)
+        c_step._ingest_tokens(ly_s, k_all[:, s:e, :], v_all[:, s:e, :], s, t_all[s:e])
+
+    assert ly_b.total_tokens == ly_s.total_tokens == total
+    assert ly_b.bridge_len == ly_s.bridge_len
+    b_len = ly_b.bridge_len
+    assert torch.equal(ly_b.valid_mask, ly_s.valid_mask)
+    assert torch.allclose(ly_b.mass, ly_s.mass, atol=1e-5)
+    assert torch.allclose(ly_b.kappa, ly_s.kappa, atol=1e-5)
+    assert torch.allclose(ly_b.nu, ly_s.nu, atol=1e-5)
+    assert torch.equal(ly_b.window_k, ly_s.window_k)
+    assert torch.equal(ly_b.window_v, ly_s.window_v)
+    assert torch.equal(ly_b.bridge_k[:, :b_len, :], ly_s.bridge_k[:, :b_len, :])
+    assert torch.equal(ly_b.bridge_v[:, :b_len, :], ly_s.bridge_v[:, :b_len, :])

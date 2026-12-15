@@ -12,8 +12,28 @@ from torch import Tensor
 
 from sgf.cache import SGFCache
 from sgf.config import SGFConfig
-from sgf.orbital_recall import OrbitalRecall
+from sgf.field import build_sink_token_lut
+from sgf.orbital_recall import OrbitalRecall, filter_superseded_candidates
 from sgf.orbital_store import OrbitalRecord, OrbitalStore
+
+
+def _build_default_sink_lut(tokenizer: Any, model_config: Any, device: torch.device) -> Tensor:
+    """Build boolean sink-token LUT for special tokens and pure punctuation/whitespace."""
+    tc = getattr(model_config, "text_config", None) or model_config
+    cfg_vocab = int(getattr(tc, "vocab_size", 0) or 0)
+    tok_vocab = int(getattr(tokenizer, "vocab_size", 0) or 0)
+    tok_len = len(tokenizer) if hasattr(tokenizer, "__len__") else 0
+    vocab_size = max(cfg_vocab, tok_vocab, tok_len, 256) + 64
+
+    sink_ids: set[int] = set(int(i) for i in getattr(tokenizer, "all_special_ids", []) if i >= 0)
+    for probe in (" ", "\n", "\t", "\r\n", ".", ",", ";", ":", "!", "?"):
+        try:
+            ids = tokenizer.encode(probe, add_special_tokens=False)
+        except Exception:  # noqa: BLE001
+            continue
+        if len(ids) == 1 and ids[0] >= 0:
+            sink_ids.add(int(ids[0]))
+    return build_sink_token_lut(vocab_size, sorted(sink_ids), device=device)
 
 
 def split_document_body_and_question_tail(raw_text: str) -> tuple[str, str]:
@@ -61,11 +81,17 @@ class SGFRunner:
         self.anchor_ids: list[int] = (
             tokenizer.encode(system_prompt, add_special_tokens=False) if system_prompt else []
         )
+        sink_lut = (
+            _build_default_sink_lut(tokenizer, model.config, self.device)
+            if self.config.enable_sink_filter
+            else None
+        )
         self.cache = SGFCache(
             model_config=model.config,
             sgf_config=self.config,
             device=self.device,
             dtype=self.dtype,
+            sink_token_lut=sink_lut,
             anchor_target=len(self.anchor_ids),
         )
         self.cache.attach_to_model(model)
@@ -110,12 +136,14 @@ class SGFRunner:
             )
             surprisals[0] = nll0[0]
         if n_tok > 1:
-            nll_rest = F.cross_entropy(
-                logits[:-1].float(),
-                token_ids[1:],
-                reduction="none",
-            )
-            surprisals[1:] = nll_rest
+            # Tile fp32 cross-entropy in 256-token slices to avoid a ~2 GB [N, V] fp32 spike
+            for s in range(0, n_tok - 1, 256):
+                e = min(s + 256, n_tok - 1)
+                surprisals[s + 1 : e + 1] = F.cross_entropy(
+                    logits[s:e].float(),
+                    token_ids[s + 1 : e + 1],
+                    reduction="none",
+                )
 
         self._prev_last_logit = logits[-1].detach().clone()
         return self._prev_last_logit, surprisals
@@ -261,10 +289,12 @@ class SGFRunner:
         if self.config.enable_orbital and query_text:
             first_layer = next(iter(self.cache.field_layers.values()))
             live_window_floor = max(0, self.cache.total_tokens - first_layer.window_len)
-            candidates = self.recall.select_stage1(
-                query_text=query_text,
-                store=self.store,
-                live_window_floor=live_window_floor,
+            candidates = filter_superseded_candidates(
+                self.recall.select_stage1(
+                    query_text=query_text,
+                    store=self.store,
+                    live_window_floor=live_window_floor,
+                )
             )
             rehydrated_kv, recalled_records = self.recall.rehydrate_and_rerank(
                 model=self.model,

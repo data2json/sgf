@@ -23,12 +23,40 @@ from transformers.cache_utils import DynamicCache
 from sgf.cache import SGFCache
 from sgf.config import SGFHeuristicsConfig
 from sgf.heuristics import score_stage2_candidate
-from sgf.orbital_store import OrbitalRecord, OrbitalStore, extract_content_tokens
+from sgf.orbital_store import (
+    OrbitalRecord,
+    OrbitalStore,
+    extract_content_tokens,
+    extract_entity_and_attr,
+)
 from sgf.rope import invert_rope_pos
 
 _REMINDER_CUES: frozenset[str] = frozenset(
     {"remember", "recall", "earlier", "previously", "before", "what", "which", "who", "value"}
 )
+
+
+def filter_superseded_candidates(
+    candidates: list[tuple[OrbitalRecord, float]],
+) -> list[tuple[OrbitalRecord, float]]:
+    """Drop retired records whose `(entity, attr)` key has an active candidate (`A -> B -> C`)."""
+    active_ea_keys = {
+        rec.entity_attr_key
+        for rec, _ in candidates
+        if rec.is_active and rec.entity_attr_key is not None
+    }
+    superseded_ids = {
+        rec.supersedes_id for rec, _ in candidates if rec.is_active and rec.supersedes_id
+    }
+    return [
+        (rec, score)
+        for rec, score in candidates
+        if rec.is_active
+        or (
+            rec.record_id not in superseded_ids
+            and (rec.entity_attr_key is None or rec.entity_attr_key not in active_ea_keys)
+        )
+    ]
 
 
 class OrbitalRecall:
@@ -68,51 +96,88 @@ class OrbitalRecall:
                     continue
                 scores[rid] = scores.get(rid, 0.0) + idf
 
+        _, q_entities = extract_entity_and_attr(query_text)
+        for ent in q_entities:
+            ent_postings = store.entity_index.get(ent)
+            if not ent_postings:
+                continue
+            ent_idf = math.log(1.0 + n_docs / (1.0 + len(ent_postings)))
+            for rid in ent_postings:
+                m = store.meta.get(rid)
+                if m is None or m.true_token_pos >= live_window_floor:
+                    continue
+                scores[rid] = scores.get(rid, 0.0) + ent_idf
+
         if not scores:
             return []
 
         m_cap = max_candidates or self.heuristics.stage1_max_candidates
 
-        # Seed with top lexical hits
+        # Seed with top lexical/entity hits (pruning weak <35%-of-peak single-word noise), then
+        # always run bounded multi-hop expansion so large corpora never starve 5-hop chains.
         ranked_seeds = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-        selected_scores: dict[int, float] = dict(ranked_seeds[:m_cap])
+        min_seed_score = 0.35 * ranked_seeds[0][1]
+        selected_scores: dict[int, float] = {
+            rid: sc for rid, sc in ranked_seeds[:m_cap] if sc >= min_seed_score
+        }
+        max_visited = max(m_cap * 8, 64)
 
-        # Bounded multi-hop closure (up to max_hops) across supersedes_id & shared entity_keys
-        frontier: set[int] = set(selected_scores.keys())
+        frontier: set[int] = {
+            rid for rid, _ in ranked_seeds[: min(4, len(ranked_seeds))] if rid in selected_scores
+        }
         for hop in range(1, max_hops + 1):
-            if len(selected_scores) >= m_cap or not frontier:
+            if not frontier or len(selected_scores) >= max_visited:
                 break
             next_frontier: set[int] = set()
-            decay = 0.85**hop
+            decay = 0.90**hop
 
-            for rid in frontier:
+            for rid in sorted(frontier, key=lambda r: selected_scores.get(r, 0.0), reverse=True):
                 meta = store.meta.get(rid)
                 if meta is None:
                     continue
-                base_score = selected_scores[rid] * decay
+                parent_score = selected_scores[rid]
+                hop_score = parent_score * decay
 
-                # 1. Supersedes chain (both directions)
-                neighbors: set[int] = set()
+                # 1. Supersedes chain (both directions; forward newer updates keep full score)
                 if meta.supersedes_id is not None:
-                    neighbors.add(meta.supersedes_id)
+                    old_nb = meta.supersedes_id
+                    old_meta = store.meta.get(old_nb)
+                    if (
+                        old_meta is not None
+                        and old_meta.true_token_pos < live_window_floor
+                        and hop_score > selected_scores.get(old_nb, -1.0)
+                    ):
+                        selected_scores[old_nb] = hop_score
+                        next_frontier.add(old_nb)
                 if rid in store.superseded_by:
-                    neighbors.add(store.superseded_by[rid])
+                    new_nb = store.superseded_by[rid]
+                    new_meta = store.meta.get(new_nb)
+                    if (
+                        new_meta is not None
+                        and new_meta.true_token_pos < live_window_floor
+                        and parent_score > selected_scores.get(new_nb, -1.0)
+                    ):
+                        selected_scores[new_nb] = parent_score
+                        next_frontier.add(new_nb)
 
-                # 2. Shared entity_keys (resolves multi-hop variable tracking)
+                # 2. Shared entity_keys (resolves multi-hop variable tracking across 1M+ tokens;
+                # skip high-degree category/header words with > 4 postings)
                 for ent in meta.entity_keys:
-                    neighbors.update(store.entity_index.get(ent, ()))
-
-                for nb in neighbors:
-                    if nb in selected_scores:
+                    ent_set = store.entity_index.get(ent)
+                    if not ent_set or len(ent_set) > 4:
                         continue
-                    nb_meta = store.meta.get(nb)
-                    if nb_meta is None or nb_meta.true_token_pos >= live_window_floor:
-                        continue
-                    selected_scores[nb] = base_score
-                    next_frontier.add(nb)
-                    if len(selected_scores) >= m_cap:
+                    for nb in ent_set:
+                        nb_meta = store.meta.get(nb)
+                        if nb_meta is None or nb_meta.true_token_pos >= live_window_floor:
+                            continue
+                        if hop_score > selected_scores.get(nb, -1.0):
+                            selected_scores[nb] = hop_score
+                            next_frontier.add(nb)
+                            if len(selected_scores) >= max_visited:
+                                break
+                    if len(selected_scores) >= max_visited:
                         break
-                if len(selected_scores) >= m_cap:
+                if len(selected_scores) >= max_visited:
                     break
             frontier = next_frontier
 

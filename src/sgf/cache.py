@@ -336,6 +336,78 @@ class SGFCache(DynamicCache):
         w_max = self.sgf_config.window_size
         b_max = self.sgf_config.bridge_size
 
+        # Fast zero-alloc ring-bypass when window is full and incoming chunk >= w_max:
+        # avoids O(Q / B) full-window `.clone()` shifts while preserving exact FIFO absorption.
+        if layer.window_len == w_max and (q_len - cursor) >= w_max:
+            n_new_evict = (q_len - cursor) - w_max
+            w_idx = 0
+            # 1. Drain old window tokens [0 .. w_max - 1] through bridge -> absorb_tokens
+            while w_idx < w_max:
+                if layer.bridge_len == 0 and (w_max - w_idx) >= b_max:
+                    layer.absorb_tokens(
+                        layer.window_k[:, w_idx : w_idx + b_max, :],
+                        layer.window_v[:, w_idx : w_idx + b_max, :],
+                        layer.window_pos[w_idx : w_idx + b_max],
+                        layer.window_token_ids[w_idx : w_idx + b_max],
+                    )
+                    w_idx += b_max
+                else:
+                    take_w = min(b_max - layer.bridge_len, w_max - w_idx)
+                    b_end = layer.bridge_len + take_w
+                    layer.bridge_k[:, layer.bridge_len : b_end, :].copy_(
+                        layer.window_k[:, w_idx : w_idx + take_w, :]
+                    )
+                    layer.bridge_v[:, layer.bridge_len : b_end, :].copy_(
+                        layer.window_v[:, w_idx : w_idx + take_w, :]
+                    )
+                    layer.bridge_pos[layer.bridge_len : b_end].copy_(
+                        layer.window_pos[w_idx : w_idx + take_w]
+                    )
+                    layer.bridge_token_ids[layer.bridge_len : b_end].copy_(
+                        layer.window_token_ids[w_idx : w_idx + take_w]
+                    )
+                    layer.bridge_len = b_end
+                    w_idx += take_w
+                    if layer.bridge_len >= b_max:
+                        layer.flush_bridge()
+
+            # 2. Drain incoming pre-window eviction tokens [cursor .. cursor + n_new_evict - 1]
+            evict_end = cursor + n_new_evict
+            while cursor < evict_end:
+                if layer.bridge_len == 0 and (evict_end - cursor) >= b_max:
+                    layer.absorb_tokens(
+                        k_pre[:, cursor : cursor + b_max, :],
+                        v[:, cursor : cursor + b_max, :],
+                        pos[cursor : cursor + b_max],
+                        tids[cursor : cursor + b_max],
+                    )
+                    cursor += b_max
+                else:
+                    take_n = min(b_max - layer.bridge_len, evict_end - cursor)
+                    b_end = layer.bridge_len + take_n
+                    layer.bridge_k[:, layer.bridge_len : b_end, :].copy_(
+                        k_pre[:, cursor : cursor + take_n, :]
+                    )
+                    layer.bridge_v[:, layer.bridge_len : b_end, :].copy_(
+                        v[:, cursor : cursor + take_n, :]
+                    )
+                    layer.bridge_pos[layer.bridge_len : b_end].copy_(pos[cursor : cursor + take_n])
+                    layer.bridge_token_ids[layer.bridge_len : b_end].copy_(
+                        tids[cursor : cursor + take_n]
+                    )
+                    layer.bridge_len = b_end
+                    cursor += take_n
+                    if layer.bridge_len >= b_max:
+                        layer.flush_bridge()
+
+            # 3. Copy trailing w_max tokens directly into window
+            layer.window_k[:, :w_max, :].copy_(k_pre[:, cursor : cursor + w_max, :])
+            layer.window_v[:, :w_max, :].copy_(v[:, cursor : cursor + w_max, :])
+            layer.window_pos[:w_max].copy_(pos[cursor : cursor + w_max])
+            layer.window_token_ids[:w_max].copy_(tids[cursor : cursor + w_max])
+            layer.window_len = w_max
+            cursor += w_max
+
         while cursor < q_len:
             rem = q_len - cursor
             space_w = w_max - layer.window_len
@@ -419,10 +491,10 @@ class SGFCache(DynamicCache):
         q_probe = self._last_q_probe.pop(layer_idx, None)
         mask_row = self._last_mask_row.pop(layer_idx, None)
         if q_probe is not None and mask_row is not None:
-            k_exp = k_read.repeat_interleave(self.num_kv_groups, dim=1).float()
-            scores = torch.matmul(q_probe.float(), k_exp.transpose(-1, -2)) / math.sqrt(
-                self.head_dim
-            )
+            q_gqa = q_probe.float().view(1, self.num_kv_heads, self.num_kv_groups, self.head_dim)
+            scores = torch.matmul(q_gqa, k_read.float().transpose(-1, -2)).view(
+                1, self.num_attention_heads, 1, -1
+            ) / math.sqrt(self.head_dim)
             scores = scores + mask_row.float()
             probs = F.softmax(scores, dim=-1)
             a_len = layer.anchor_len

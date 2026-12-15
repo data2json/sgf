@@ -16,6 +16,7 @@ from torch import Tensor
 from sgf.config import SGFHeuristicsConfig
 
 _STRUCTURED_PAYLOAD_RE = re.compile(r"(?:\d|[=:]|\b[A-Z][A-Za-z0-9_]{1,}\b|\b[0-9a-fA-F]{6,}\b)")
+_EXPLICIT_BINDING_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_]{0,31}\s*(?::=|=)\s*[A-Za-z0-9_.\-'\"]+")
 _TRIU_MASK_CACHE: dict[tuple[int, torch.device], Tensor] = {}
 
 
@@ -45,7 +46,9 @@ def should_admit_statement(
     """Surprisal-gated orbital memory admission rule (SPEC Sec. 4.2)."""
     if max_nll >= cfg.surprisal_max_nats:
         return True
-    return mean_nll >= cfg.surprisal_mean_nats and has_structured_payload(text)
+    if mean_nll >= cfg.surprisal_mean_nats and has_structured_payload(text):
+        return True
+    return max_nll >= cfg.surprisal_mean_nats and bool(_EXPLICIT_BINDING_RE.search(text))
 
 
 def score_stage2_candidate(

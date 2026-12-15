@@ -28,6 +28,7 @@ class SGFHeuristicsConfig(BaseModel):
     topic_ema_rate: float = Field(default=0.05, gt=0.0, le=1.0)
     num_topics: int = Field(default=64, ge=1)
     max_merges_per_batch: int = Field(default=32, ge=1)
+    gist_logit_mass_cap: float | None = Field(default=16384.0, gt=0.0)
 
     # --- 4.2 Surprisal-gated orbital memory writer ---
     surprisal_max_nats: float = Field(default=5.5, ge=0.0)

@@ -1650,4 +1650,10 @@ class SGFFieldLayer:
         """Return `[H_kv, C]` additive attention logit bias (+ln(M_i) valid, -inf invalid)."""
         safe_mass = self.mass.clamp(min=1.0)
         log_mass = torch.log(safe_mass)
+        mass_cap = self.config.heuristics.gist_logit_mass_cap
+        if mass_cap is not None:
+            active_sum = torch.where(self.valid_mask, self.mass, torch.zeros_like(self.mass)).sum(
+                dim=-1, keepdim=True
+            )
+            log_mass = log_mass - torch.log((active_sum / mass_cap).clamp(min=1.0))
         return torch.where(self.valid_mask, log_mass, torch.full_like(log_mass, float("-inf")))
