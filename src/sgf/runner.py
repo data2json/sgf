@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from sgf.cache import SGFCache
+from sgf.cache import SGFCache, _resolve_text_backbone
 from sgf.config import SGFConfig
 from sgf.field import build_sink_token_lut
 from sgf.orbital_recall import OrbitalRecall, filter_superseded_candidates
@@ -131,7 +131,7 @@ class SGFRunner:
 
     def _attach_dense_hook(self) -> None:
         """Attach a forward hook to a single late-mid decoder layer for dense embeddings."""
-        base_model = getattr(self.model, "model", self.model)
+        base_model = _resolve_text_backbone(self.model)
         layers_mod = getattr(base_model, "layers", None)
         if layers_mod is None or len(layers_mod) == 0:
             return

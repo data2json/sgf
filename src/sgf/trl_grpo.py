@@ -62,6 +62,7 @@ class SGFGRPORolloutConfig(BaseModel):
     ingest_assistant_turns: bool = Field(default=True)
     env_obs_chunk_size: int = Field(default=2048, ge=64)
     batched_decode: bool = Field(default=True)
+    anchor_target: int = Field(default=0, ge=0)
 
 
 @dataclass
@@ -72,6 +73,7 @@ class EnvStepResult:
     done: bool = False
     reward: float = 0.0
     info: dict[str, Any] = field(default_factory=dict)
+    recall_query: str | None = None
 
 
 EnvStepFn = Callable[[int, int, str, Any], Awaitable[EnvStepResult] | EnvStepResult]
@@ -314,10 +316,41 @@ class SGFGRPORolloutWrapper:
                     runner.activate()
                     try:
                         runner.cache.clear_recalled_pool()
+                        if (
+                            step_res.recall_query
+                            and cfg.sgf_config.enable_orbital
+                            and len(runner.store.meta) > 0
+                        ):
+                            first_layer = next(iter(runner.cache.field_layers.values()))
+                            live_floor = max(
+                                0, runner.cache.total_tokens - first_layer.window_len
+                            )
+                            q_emb = runner.encode_query_embedding(step_res.recall_query)
+                            cands = filter_superseded_candidates(
+                                runner.recall.select_stage1(
+                                    query_text=step_res.recall_query,
+                                    store=runner.store,
+                                    live_window_floor=live_floor,
+                                    query_embedding=q_emb,
+                                )
+                            )
+                            if cands:
+                                rehydrated_kv, recalled_recs = (
+                                    runner.recall.rehydrate_and_rerank(
+                                        model=runner.model,
+                                        tokenizer=runner.tokenizer,
+                                        cache=runner.cache,
+                                        anchor_ids=runner.anchor_ids,
+                                        query_text=step_res.recall_query,
+                                        candidates=cands,
+                                    )
+                                )
+                                runner.cache.set_recalled_pool(rehydrated_kv)
+                                recalled_total += len(recalled_recs)
                         runner.feed_chunks(
                             obs_text,
                             chunk_size=cfg.env_obs_chunk_size,
-                            ingest_to_store=True,
+                            ingest_to_store=step_res.recall_query is None,
                             track_word_freq=False,
                         )
                     finally:
@@ -366,6 +399,7 @@ class SGFGRPORolloutWrapper:
             sgf_config=cfg.sgf_config,
             device=device,
             dtype=dtype,
+            anchor_target=cfg.anchor_target,
         )
         completion_ids: list[list[int]] = [[] for _ in range(n_eps)]
         logprobs: list[list[float]] = [[] for _ in range(n_eps)]
@@ -425,6 +459,9 @@ class SGFGRPORolloutWrapper:
 
                 next_active: list[int] = []
                 obs_texts: list[str] = []
+                explicit_recall_eps: list[int] = []
+                explicit_recall_qs: list[str] = []
+                any_explicit_recall = False
                 for ep, step_res in zip(active, step_results, strict=True):
                     total_rewards[ep] += float(step_res.reward)
                     if step_res.done or turn_idx == cfg.max_turns - 1:
@@ -436,8 +473,19 @@ class SGFGRPORolloutWrapper:
                     env_mask[ep].extend([0] * len(obs_ids))
                     latest_queries[ep] = step_res.observation
                     runner.cache.clear_recalled_pool(batch_idx=ep)
+                    if step_res.recall_query and cfg.sgf_config.enable_orbital:
+                        explicit_recall_eps.append(ep)
+                        explicit_recall_qs.append(step_res.recall_query)
+                        any_explicit_recall = True
                     next_active.append(ep)
                     obs_texts.append(obs_text)
+
+                if explicit_recall_eps:
+                    rec_counts = runner.recall_batch(
+                        explicit_recall_qs, active_indices=explicit_recall_eps
+                    )
+                    for ep, cnt in zip(explicit_recall_eps, rec_counts, strict=True):
+                        recalled_totals[ep] += cnt
 
                 active = next_active
                 if active:
@@ -445,7 +493,7 @@ class SGFGRPORolloutWrapper:
                         obs_texts,
                         active_indices=active,
                         chunk_size=cfg.env_obs_chunk_size,
-                        ingest_to_store=True,
+                        ingest_to_store=not any_explicit_recall,
                     )
         finally:
             runner.close()

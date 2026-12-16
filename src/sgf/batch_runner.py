@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from sgf.cache import SGFCache
+from sgf.cache import SGFCache, _resolve_text_backbone
 from sgf.config import SGFConfig
 from sgf.orbital_recall import OrbitalRecall, filter_superseded_candidates
 from sgf.orbital_store import OrbitalStore
@@ -31,6 +31,7 @@ class SGFBatchRunner:
         sgf_config: SGFConfig | None = None,
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
+        anchor_target: int = 0,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -50,7 +51,7 @@ class SGFBatchRunner:
             device=self.device,
             dtype=self.dtype,
             sink_token_lut=sink_lut,
-            anchor_target=0,
+            anchor_target=anchor_target,
             batch_size=self.batch_size,
         )
         self.stores: list[OrbitalStore] = [
@@ -73,7 +74,7 @@ class SGFBatchRunner:
         self.activate()
 
     def _attach_dense_hook(self) -> None:
-        base_model = getattr(self.model, "model", self.model)
+        base_model = _resolve_text_backbone(self.model)
         layers_mod = getattr(base_model, "layers", None)
         if layers_mod is None or len(layers_mod) == 0:
             return

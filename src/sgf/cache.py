@@ -68,6 +68,20 @@ def _ensure_sgf_triton_registered() -> None:
     _SGF_TRITON_REGISTERED = True
 
 
+def _resolve_text_backbone(model: Any) -> Any:
+    """Resolve the text decoder module holding `.layers` and `.rotary_emb`.
+
+    Supports `ForCausalLM` (`model.model`), multimodal `ForConditionalGeneration`
+    wrappers like `Qwen3_5ForConditionalGeneration` (`model.model.language_model`),
+    and `PeftModel` wrappers.
+    """
+    m = model.get_base_model() if hasattr(model, "get_base_model") else model
+    base = getattr(m, "model", m)
+    if hasattr(base, "language_model"):
+        base = base.language_model
+    return base
+
+
 def _resolve_text_config(model_config: Any) -> Any:
     """Return `text_config` for multimodal-wrapped configs (e.g. Qwen3.5), else config itself."""
     return getattr(model_config, "text_config", model_config)
@@ -791,7 +805,7 @@ class SGFCache(DynamicCache):
             sgf_triton_attention(wq32, wk, wk, wb)
 
         # Sync inv_freq from the live model if present
-        base_model = getattr(model, "model", model)
+        base_model = _resolve_text_backbone(model)
         rotary_emb = getattr(base_model, "rotary_emb", None)
         if rotary_emb is not None and hasattr(rotary_emb, "inv_freq"):
             self.inv_freq = rotary_emb.inv_freq.detach().to(device=self.device, dtype=torch.float32)
