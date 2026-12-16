@@ -1,0 +1,116 @@
+{
+  "model": "Qwen/Qwen3.5-0.8B",
+  "steps": 150,
+  "completed_steps": 25,
+  "before": {
+    "id": {
+      "mean_reward": 0.6770833333333334,
+      "combined_acc": 0.2916666666666667,
+      "evicted_acc": 0.5833333333333334,
+      "evicted_reward": 0.6041666666666666,
+      "evicted_turns": 1.9166666666666667,
+      "evicted_kv_recall_rate": 0.9166666666666666,
+      "in_window_acc": 0.0,
+      "in_window_direct_rate": 0.0,
+      "in_window_reward": 0.75,
+      "in_window_turns": 2.0
+    },
+    "ood": {
+      "mean_reward": 0.609375,
+      "combined_acc": 0.3125,
+      "evicted_acc": 0.625,
+      "evicted_reward": 0.65625,
+      "evicted_turns": 1.875,
+      "evicted_kv_recall_rate": 0.875,
+      "in_window_acc": 0.0,
+      "in_window_direct_rate": 0.0,
+      "in_window_reward": 0.5625,
+      "in_window_turns": 2.0
+    }
+  },
+  "eval_history": [
+    {
+      "step": 25,
+      "id": {
+        "mean_reward": 0.8125,
+        "combined_acc": 0.375,
+        "evicted_acc": 0.75,
+        "evicted_reward": 0.875,
+        "evicted_turns": 2.0,
+        "evicted_kv_recall_rate": 1.0,
+        "in_window_acc": 0.0,
+        "in_window_direct_rate": 0.0,
+        "in_window_reward": 0.75,
+        "in_window_turns": 2.0
+      },
+      "ood": {
+        "mean_reward": 0.90625,
+        "combined_acc": 0.4375,
+        "evicted_acc": 0.875,
+        "evicted_reward": 1.0625,
+        "evicted_turns": 2.0,
+        "evicted_kv_recall_rate": 1.0,
+        "in_window_acc": 0.0,
+        "in_window_direct_rate": 0.0,
+        "in_window_reward": 0.75,
+        "in_window_turns": 2.0
+      }
+    }
+  ],
+  "log_history": [
+    {
+      "loss": 0.020328745245933533,
+      "grad_norm": 1.7250597476959229,
+      "learning_rate": 9.4e-06,
+      "num_tokens": 250672.0,
+      "completions/mean_length": 25.8,
+      "completions/min_length": 22.8,
+      "completions/max_length": 37.1,
+      "completions/clipped_ratio": 1.0,
+      "completions/mean_terminated_length": 0.0,
+      "completions/min_terminated_length": 0.0,
+      "completions/max_terminated_length": 0.0,
+      "rewards/_env_reward_func/mean": 0.7406249970197678,
+      "rewards/_env_reward_func/std": 0.540458595752716,
+      "reward": 0.7406249970197678,
+      "reward_std": 0.540458595752716,
+      "frac_reward_zero_std": 0.65,
+      "entropy": 0.05437240495812148,
+      "clip_ratio/low_mean": 0.0,
+      "clip_ratio/high_mean": 0.0,
+      "clip_ratio/region_mean": 0.0,
+      "clip_ratio/low_min": 0.0,
+      "clip_ratio/high_max": 0.0,
+      "step_time": 47.83345801159739,
+      "epoch": 0.06666666666666667,
+      "step": 10
+    },
+    {
+      "loss": 0.009562420845031738,
+      "grad_norm": 0.0,
+      "learning_rate": 8.733333333333333e-06,
+      "num_tokens": 500514.0,
+      "completions/mean_length": 25.60625,
+      "completions/min_length": 24.1,
+      "completions/max_length": 32.6,
+      "completions/clipped_ratio": 1.0,
+      "completions/mean_terminated_length": 0.0,
+      "completions/min_terminated_length": 0.0,
+      "completions/max_terminated_length": 0.0,
+      "rewards/_env_reward_func/mean": 0.7626562505960465,
+      "rewards/_env_reward_func/std": 0.4015444666147232,
+      "reward": 0.7626562505960465,
+      "reward_std": 0.4015444666147232,
+      "frac_reward_zero_std": 0.925,
+      "entropy": 0.04037307919934392,
+      "clip_ratio/low_mean": 0.0,
+      "clip_ratio/high_mean": 0.0,
+      "clip_ratio/region_mean": 0.0,
+      "clip_ratio/low_min": 0.0,
+      "clip_ratio/high_max": 0.0,
+      "step_time": 47.71410053889267,
+      "epoch": 0.13333333333333333,
+      "step": 20
+    }
+  ]
+}

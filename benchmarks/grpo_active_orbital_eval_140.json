@@ -1,0 +1,58 @@
+{
+  "base": {
+    "in_dist_100": {
+      "n": 100,
+      "mean_reward": 0.2515,
+      "overall_answer_acc": 0.47,
+      "evicted_acc": 0.04,
+      "evicted_kv_recall_rate": 0.04,
+      "evicted_reward": -0.48,
+      "evicted_turns": 1.22,
+      "in_window_answer_acc": 0.9,
+      "in_window_direct_rate": 0.72,
+      "in_window_reward": 0.983,
+      "in_window_turns": 1.24
+    },
+    "ood_40": {
+      "n": 40,
+      "mean_reward": 0.3337,
+      "overall_answer_acc": 0.5,
+      "evicted_acc": 0.05,
+      "evicted_kv_recall_rate": 0.1,
+      "evicted_reward": -0.445,
+      "evicted_turns": 1.25,
+      "in_window_answer_acc": 0.95,
+      "in_window_direct_rate": 0.85,
+      "in_window_reward": 1.1125,
+      "in_window_turns": 1.1
+    }
+  },
+  "active_orbital_step25": {
+    "in_dist_100": {
+      "n": 100,
+      "mean_reward": 0.805,
+      "overall_answer_acc": 0.87,
+      "evicted_acc": 0.76,
+      "evicted_kv_recall_rate": 1.0,
+      "evicted_reward": 0.89,
+      "evicted_turns": 2.0,
+      "in_window_answer_acc": 0.98,
+      "in_window_direct_rate": 0.0,
+      "in_window_reward": 0.72,
+      "in_window_turns": 2.0
+    },
+    "ood_40": {
+      "n": 40,
+      "mean_reward": 0.6887,
+      "overall_answer_acc": 0.8,
+      "evicted_acc": 0.6,
+      "evicted_kv_recall_rate": 1.0,
+      "evicted_reward": 0.6275,
+      "evicted_turns": 2.05,
+      "in_window_answer_acc": 1.0,
+      "in_window_direct_rate": 0.0,
+      "in_window_reward": 0.75,
+      "in_window_turns": 2.0
+    }
+  }
+}
